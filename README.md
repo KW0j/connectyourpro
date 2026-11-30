@@ -19,7 +19,7 @@
 
 connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and presents either generation to supported games as an Xbox 360 (XInput) or DualShock 4 controller.
 
-**New in 1.2.0** — Model-specific live maps, configurable Capture and C shortcuts, program launching and optional HidHide setup for double input. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.2.0) · [Forza Horizon 6 setup and tested A-button fix](https://connectyour.pro/forza-horizon-6-switch-pro-controller.html)
+**New in 1.2.0** - Model-specific live maps, configurable Capture and C shortcuts, program launching and optional HidHide setup for double input. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.2.0)
 
 ## Features
 
