@@ -1370,6 +1370,7 @@ static void SendNeutral(PVIGEM_CLIENT vigem, PVIGEM_TARGET pad) {
 }
 
 static void ReadLoop(HANDLE hDev, PVIGEM_CLIENT vigem) {
+    UsbProMotion usbMotion;
     const InputSource src = g_inputSource;
     const bool hidClass = (src == InputSource::Hid);
     AppLog(src == InputSource::Bulk   ? "[READ] Thread started — bulk mode (vendor pipe)" :
@@ -1464,6 +1465,14 @@ static void ReadLoop(HANDLE hDev, PVIGEM_CLIENT vigem) {
         const auto pad = g_pad;
         if (!pad) continue;
         if (bytesRead < 12) continue;
+        if (!isProCon1 && reportId == 0x09 && g_dsuServer.IsRunning()) {
+            if (auto sample = usbMotion.Decode(report)) {
+                g_dsuServer.UpdateController(0, GenerateSwitch2ProReport(report), true, &*sample);
+                g_lastMotionTick = GetTickCount64();
+            }
+        } else {
+            usbMotion = {};
+        }
         UpdateSystemButtons(DecodeSystemButtons(report.data(), bytesRead, reportId == 0x09, !isProCon1), emuOn);
         const bool useDs4 = (g_target == EmulationTarget::DualShock4);
         if (useDs4) {
@@ -1862,6 +1871,7 @@ static void DoConnect() {
         g_batteryLevel.store(-1);
         g_emulationOn.store(true);
         g_running.store(true, std::memory_order_release);
+        if (pc2 && g_dsuEnabled) StartMotionServer();
         g_readThread   = std::thread(ReadLoop, hDev, g_vigem);
         g_rumbleThread = std::thread(RumbleLoop);
 
@@ -1950,7 +1960,69 @@ static void CleanupDX11() {
     if (g_pd3dDevice)        { g_pd3dDevice->Release();        g_pd3dDevice = nullptr; }
 }
 
+constexpr UINT TrayMessage = WM_APP + 1;
+static const UINT g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+static bool g_inTray = false;
+
+static NOTIFYICONDATAW TrayIcon(HWND window) {
+    NOTIFYICONDATAW icon{};
+    icon.cbSize = sizeof(icon);
+    icon.hWnd = window;
+    icon.uID = 1;
+    return icon;
+}
+
+static bool AddTrayIcon(HWND window) {
+    auto icon = TrayIcon(window);
+    icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    icon.hIcon = reinterpret_cast<HICON>(GetClassLongPtrW(window, GCLP_HICONSM));
+    icon.uCallbackMessage = TrayMessage;
+    wcscpy_s(icon.szTip, L"connectyourpro");
+    if (!Shell_NotifyIconW(NIM_ADD, &icon)) return false;
+    icon.uVersion = NOTIFYICON_VERSION_4;
+    if (Shell_NotifyIconW(NIM_SETVERSION, &icon)) return true;
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+    return false;
+}
+
+static void RemoveTrayIcon(HWND window) {
+    if (!g_inTray) return;
+    g_inTray = false;
+    auto icon = TrayIcon(window);
+    Shell_NotifyIconW(NIM_DELETE, &icon);
+}
+
+static void RestoreFromTray(HWND window) {
+    RemoveTrayIcon(window);
+    ShowWindow(window, SW_RESTORE);
+    SetForegroundWindow(window);
+}
+
+static void ShowTrayMenu(HWND window, POINT point) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    constexpr UINT open = 1, exitApp = 2;
+    AppendMenuW(menu, MF_STRING, open, L"Open connectyourpro");
+    AppendMenuW(menu, MF_STRING, exitApp, L"Exit");
+    SetMenuDefaultItem(menu, open, FALSE);
+    SetForegroundWindow(window);
+    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                  point.x, point.y, 0, window, nullptr);
+    DestroyMenu(menu);
+    PostMessageW(window, WM_NULL, 0, 0);
+    if (command == open) RestoreFromTray(window);
+    else if (command == exitApp) PostMessageW(window, WM_CLOSE, 0, 0);
+    else {
+        auto icon = TrayIcon(window);
+        Shell_NotifyIconW(NIM_SETFOCUS, &icon);
+    }
+}
+
 static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_taskbarCreated && msg == g_taskbarCreated && g_inTray) {
+        if (!AddTrayIcon(hWnd)) RestoreFromTray(hWnd);
+        return 0;
+    }
     if (ImGui_ImplWin32_WndProcHandler(hWnd, msg, wParam, lParam)) return true;
     switch (msg) {
         case WM_GETMINMAXINFO: {
@@ -1958,8 +2030,28 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             limits->ptMinTrackSize = {470, 360};
             return 0;
         }
+        case TrayMessage:
+            if (!g_inTray) return 0;
+            switch (LOWORD(lParam)) {
+                case NIN_SELECT:
+                case NIN_KEYSELECT:
+                    RestoreFromTray(hWnd);
+                    break;
+                case WM_CONTEXTMENU: {
+                    POINT point{static_cast<short>(LOWORD(wParam)), static_cast<short>(HIWORD(wParam))};
+                    if (point.x == -1 && point.y == -1) GetCursorPos(&point);
+                    ShowTrayMenu(hWnd, point);
+                    break;
+                }
+            }
+            return 0;
         case WM_SIZE:
+            if (wParam == SIZE_MINIMIZED && !g_inTray && AddTrayIcon(hWnd)) {
+                g_inTray = true;
+                ShowWindow(hWnd, SW_HIDE);
+            }
             if (g_pd3dDevice && wParam != SIZE_MINIMIZED) {
+                RemoveTrayIcon(hWnd);
                 CleanupRTV();
                 g_pSwapChain->ResizeBuffers(0, (UINT)LOWORD(lParam), (UINT)HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0);
                 CreateRTV();
@@ -1969,6 +2061,7 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
             break;
         case WM_DESTROY:
+            RemoveTrayIcon(hWnd);
             PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -2116,11 +2209,12 @@ static void StatusRow(bool on, const char* connection, const char* output, int l
         const ImU32 outline = ImGui::GetColorU32(TEXT_DIM);
         const ImU32 filled = ImGui::GetColorU32(level <= 1 ? RED : level <= 2 ? ORANGE : GREEN);
         const ImU32 empty = ImGui::GetColorU32(ImGuiCol_TextDisabled, .35f);
-        dl->AddRect({x,cy-7}, {x+bodyWidth,cy+7}, outline, 3.f);
-        dl->AddRectFilled({x+bodyWidth+1,cy-3}, {x+bodyWidth+4,cy+3}, outline, 1.f);
+        const float batteryY = cy + 1.f;
+        dl->AddRect({x,batteryY-7}, {x+bodyWidth,batteryY+7}, outline, 3.f);
+        dl->AddRectFilled({x+bodyWidth+1,batteryY-3}, {x+bodyWidth+4,batteryY+3}, outline, 1.f);
         for (int i = 0; i < segments; ++i) {
             const float start = x + inset + i * (cell + cellGap);
-            dl->AddRectFilled({start,cy-4}, {start+cell,cy+4}, i < level ? filled : empty, 1.f);
+            dl->AddRectFilled({start,batteryY-4}, {start+cell,batteryY+4}, i < level ? filled : empty, 1.f);
         }
         const float helpX = x + batteryWidth - helpRadius;
         const ImU32 ink = showHelp ? ImGui::GetColorU32(TEXT_MAIN) : outline;
@@ -2807,7 +2901,7 @@ static void DrawEffects() {
     ui::Section("Motion streaming");
     // DSU + rumble — both work on the fly
     {
-        const bool supportsMotion = g_inputSource == InputSource::Ble;
+        const bool supportsMotion = g_model == ControllerModel::ProCon2;
         bool dsu = g_dsuServer.IsRunning();
         ImGui::BeginDisabled(!supportsMotion);
         if (ImGui::Checkbox("Gyro (DSU)", &dsu)) {
@@ -2818,7 +2912,7 @@ static void DrawEffects() {
         }
         ImGui::EndDisabled();
         if (!supportsMotion && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Pro Controller 2 via Bluetooth");
+            ImGui::SetTooltip("Available on Pro Controller 2");
         else if (g_dsuServer.IsRunning()) {
             ui::Hint("127.0.0.1:26760 (UDP)");
             auto tick = g_lastMotionTick.load();
@@ -2864,7 +2958,8 @@ static void DrawEffects() {
 // ─── WinMain ─────────────────────────────────────────────────────────────────
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int) {
-    if (std::string(commandLine) == "--console" && AllocConsole()) {
+    const std::string argument(commandLine);
+    if ((argument == "--console" || argument == "-debug") && AllocConsole()) {
         FILE* dummy;
         freopen_s(&dummy, "CONOUT$", "w", stdout);
         freopen_s(&dummy, "CONOUT$", "w", stderr);
@@ -2965,14 +3060,17 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int) {
         if (done) break;
         LaunchPendingPrograms();
 
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-
         if (g_screen.load() == AppScreen::Running && g_transportLost.exchange(false)) {
             DoDisconnect();
             g_connectError = "Controller disconnected. Reconnect the controller and press Connect.";
         }
+        if (IsIconic(g_hwnd)) {
+            MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            continue;
+        }
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
         switch (g_screen.load()) {
             case AppScreen::Setup:      DrawSetupScreen();      break;
             case AppScreen::Connecting: DrawConnectingScreen(); break;

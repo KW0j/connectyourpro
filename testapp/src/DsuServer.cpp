@@ -74,12 +74,12 @@ uint32_t Crc32(const uint8_t* data, size_t size)
     return ~crc;
 }
 
-void WriteControllerHeader(std::vector<uint8_t>& out, uint8_t slot, bool connected)
+void WriteControllerHeader(std::vector<uint8_t>& out, uint8_t slot, bool connected, uint8_t connectionType)
 {
     out.push_back(slot);
     out.push_back(connected ? 2 : 0);
     out.push_back(connected ? 2 : 0);
-    out.push_back(connected ? 2 : 0);
+    out.push_back(connected ? connectionType : 0);
     out.push_back(0x00);
     out.push_back(0x00);
     out.push_back(0x00);
@@ -142,10 +142,10 @@ std::vector<uint8_t> BuildVersionPacket(uint32_t serverId)
     return out;
 }
 
-std::vector<uint8_t> BuildInfoPacket(uint32_t serverId, uint8_t slot, bool connected)
+std::vector<uint8_t> BuildInfoPacket(uint32_t serverId, uint8_t slot, const DsuServer::ControllerState& state)
 {
     auto out = MakePacket(serverId, kMsgControllerInfo);
-    WriteControllerHeader(out, slot, connected);
+    WriteControllerHeader(out, slot, state.connected, state.connectionType);
     out.push_back(0);
     FinalizePacket(out);
     return out;
@@ -155,7 +155,7 @@ std::vector<uint8_t> BuildDataPacket(uint32_t serverId, uint8_t slot, DsuServer:
 {
     const auto& report = state.report.Report;
     auto out = MakePacket(serverId, kMsgControllerData);
-    WriteControllerHeader(out, slot, state.connected);
+    WriteControllerHeader(out, slot, state.connected, state.connectionType);
     out.push_back(state.connected ? 1 : 0);
     WriteU32(out, state.packetCounter);
 
@@ -203,13 +203,13 @@ std::vector<uint8_t> BuildDataPacket(uint32_t serverId, uint8_t slot, DsuServer:
     out.push_back(report.bTriggerL);
 
     out.insert(out.end(), 12, 0);
-    WriteU64(out, NowMicros());
-    WriteFloat(out, report.wAccelX / 4096.0f);
-    WriteFloat(out, report.wAccelY / 4096.0f);
-    WriteFloat(out, report.wAccelZ / 4096.0f);
-    WriteFloat(out, report.wGyroX * 360.0f / 48000.0f);
-    WriteFloat(out, report.wGyroY * 360.0f / 48000.0f);
-    WriteFloat(out, report.wGyroZ * 360.0f / 48000.0f);
+    WriteU64(out, state.motionTime);
+    WriteFloat(out, state.motion.accelX);
+    WriteFloat(out, state.motion.accelY);
+    WriteFloat(out, state.motion.accelZ);
+    WriteFloat(out, state.motion.pitch);
+    WriteFloat(out, state.motion.yaw);
+    WriteFloat(out, state.motion.roll);
 
     FinalizePacket(out);
     return out;
@@ -294,12 +294,12 @@ bool DsuServer::Start(uint16_t port)
                     if (slot >= controllers_.size()) {
                         continue;
                     }
-                    bool connected = false;
+                    ControllerState state;
                     {
                         std::lock_guard<std::mutex> lock(controllersMutex_);
-                        connected = controllers_[slot].connected;
+                        state = controllers_[slot];
                     }
-                    auto response = BuildInfoPacket(serverId_, slot, connected);
+                    auto response = BuildInfoPacket(serverId_, slot, state);
                     sendto(static_cast<SOCKET>(socket_), reinterpret_cast<const char*>(response.data()), static_cast<int>(response.size()), 0, reinterpret_cast<sockaddr*>(&client), clientLen);
                 }
             }
@@ -374,7 +374,8 @@ void DsuServer::SetControllerConnected(uint8_t slot, bool connected)
     }
 }
 
-void DsuServer::UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool connected)
+void DsuServer::UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool connected,
+                                 const DsuMotionSample* usbMotion)
 {
     if (slot >= controllers_.size()) {
         return;
@@ -385,6 +386,13 @@ void DsuServer::UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool
         std::lock_guard<std::mutex> lock(controllersMutex_);
         auto& state = controllers_[slot];
         state.report = report;
+        const auto& r = report.Report;
+        constexpr float gyroScale = 360.f / 48000.f;
+        state.motion = usbMotion ? *usbMotion : DsuMotionSample{
+            r.wAccelX / 4096.f, r.wAccelY / 4096.f, r.wAccelZ / 4096.f,
+            r.wGyroX * gyroScale, r.wGyroY * gyroScale, r.wGyroZ * gyroScale};
+        state.connectionType = usbMotion ? 1 : 2;
+        state.motionTime = NowMicros();
         state.connected = connected;
         ++state.packetCounter;
         snapshot = state;

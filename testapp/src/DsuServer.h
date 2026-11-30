@@ -6,6 +6,7 @@
 #include <mutex>
 #include <thread>
 #include <ViGEm/Client.h>
+#include "UsbProMotion.h"
 
 class DsuServer {
 public:
@@ -20,10 +21,14 @@ public:
     bool IsRunning() const;
 
     void SetControllerConnected(uint8_t slot, bool connected = true);
-    void UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool connected = true);
+    void UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool connected = true,
+                          const DsuMotionSample* usbMotion = nullptr);
 
     struct ControllerState {
         DS4_REPORT_EX report{};
+        DsuMotionSample motion{};
+        uint8_t connectionType = 2;
+        uint64_t motionTime = 0;
         bool connected = false;
         uint32_t packetCounter = 0;
     };
