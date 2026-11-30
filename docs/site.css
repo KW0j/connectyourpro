@@ -41,7 +41,7 @@ section{padding:clamp(42px,6vw,76px) 0;border-top:1px solid var(--line);scroll-m
 summary{cursor:pointer;font-weight:650;padding:15px 0}
 details{border-bottom:1px solid var(--line)}
 details p{max-width:75ch;color:var(--muted);padding-bottom:18px}
-.ad-slot{max-width:100%;overflow:auto;text-align:center}
+.ad-slot{max-width:100%;overflow:auto;text-align:center;padding-top:28px}
 footer{border-top:1px solid var(--line);padding:38px 0}
 footer h4{margin:0 0 8px}footer p,.legal{font-size:.88rem}
 .legal{margin-top:24px}
