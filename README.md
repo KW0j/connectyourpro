@@ -29,7 +29,7 @@ connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and pre
 - Shows up in games as **Xbox 360 (XInput)** or **DualShock 4** - switchable in the app
 - **Live controller test view**
 - **Button remapping**
-- **DSU server** (Cemuhook protocol) - gyro/motion for Dolphin, Cemu and other emulators with Pro Controller 2 over Bluetooth LE.
+- **DSU server** (Cemuhook protocol) - gyro and accelerometer for Dolphin, Cemu and other emulators with Pro Controller 2 over USB or Bluetooth LE. Enable **Motion & rumble → Gyro (DSU)** and connect the emulator to `127.0.0.1:26760`.
 
 ## Installation
 
@@ -38,6 +38,10 @@ connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and pre
 2. Run it - the installer also sets up the [ViGEmBus](https://github.com/nefarius/ViGEmBus)
    driver (required for virtual gamepads) if it's not present.
 3. Launch connectyourpro, pick your controller, connection and output type, hit **Connect**.
+
+Minimize the window to keep playing with connectyourpro in the Windows notification area.
+Click its tray icon to reopen the window, or right-click and choose **Exit** to stop the app.
+For a separate debug console, launch `connectyourpro.exe -debug`.
 
 If a game detects both your Nintendo controller and the emulated pad, plug in the
 controller and select **Hide connected Nintendo controllers from games with HidHide**
