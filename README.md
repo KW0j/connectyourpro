@@ -19,7 +19,7 @@
 
 connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and presents either generation to supported games as an Xbox 360 (XInput) or DualShock 4 controller.
 
-**New in 1.2** - Model-specific live maps, configurable Capture and C shortcuts, program launching and optional HidHide setup for double input. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.2.0)
+**New in 1.2.3** — Stream Switch 2 Pro Controller motion over USB, minimize to the Windows tray, and see the battery level reported by the controller over Bluetooth. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.2.3)
 
 ## Features
 
