@@ -12,6 +12,12 @@ enum class GyroSource { Both, Left, Right };
 enum class GyroMode { DS4Raw, DS4SwitchEmu, DsuUdp };
 enum class MotionProfile { Raw, SwitchEmu };
 
+// Switch 2 Power Info: bits 2..5 carry a gauge step, 10..15 are reserved.
+inline int Switch2BatteryLevel(uint8_t powerInfo) {
+    const int level = (powerInfo >> 2) & 0x0F;
+    return level <= 9 ? level : -1;
+}
+
 struct StickData {
     int16_t x;
     int16_t y;

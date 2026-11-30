@@ -131,8 +131,8 @@ static std::atomic<uint8_t> g_rumbleSmall{0};
 static std::atomic<bool>    g_rumbleTest{false};   // in-app tester bypasses the enable switch
 static std::thread          g_rumbleThread;
 
-// Battery voltage in mV, read from BLE input reports (0 = unknown)
-static std::atomic<int>     g_batteryMv{0};
+// Native Switch 2 gauge level (0..9). -1 means no valid reading this session.
+static std::atomic<int>     g_batteryLevel{-1};
 
 // Windows 10's BLE stack caps notification polling around ~20 Hz (Win11: ~70 Hz)
 static bool IsWindows11OrNewer() {
@@ -938,12 +938,17 @@ namespace WSS = winrt::Windows::Storage::Streams;
 constexpr uint16_t NINTENDO_MFG_ID = 1363;
 static const std::vector<uint8_t> NINTENDO_MFG_PREFIX = {0x01, 0x00, 0x03, 0x7E};
 static const wchar_t* BLE_INPUT_UUID = L"ab7de9be-89fe-49ad-828f-118f09df7fd2";
+// Both Pro-specific reports have Power Info at offset 1 (no report ID on BLE).
+static const wchar_t* BLE_POWER_UUID = L"7492866c-ec3e-4619-8258-32755ffcc0f9";
+static const wchar_t* BLE_PRO_REPORT_UUID = L"7492866c-ec3e-4619-8258-32755ffcc0f8";
 static const wchar_t* BLE_WRITE_UUID = L"649d4ac9-8eb7-4e6c-af44-1ea54fe5f005";
 // Pro Controller 2 vibration characteristic (protocol research: Switch2Connect)
 static const wchar_t* BLE_VIB_UUID   = L"cc483f51-9258-427d-a939-630c31f72b05";
 
 static WBT::BluetoothLEDevice  g_bleDevice{nullptr};
 static WGA::GattCharacteristic g_bleInput{nullptr};
+static WGA::GattCharacteristic g_blePower{nullptr};
+static std::jthread            g_batteryThread;
 static WGA::GattCharacteristic g_bleWrite{nullptr};
 static WGA::GattCharacteristic g_bleVib{nullptr};
 static winrt::event_token      g_bleToken{};
@@ -1006,11 +1011,14 @@ static bool BleConnect() {
     }
 
     WGA::GattCharacteristic inputCh{nullptr}, writeCh{nullptr}, vibCh{nullptr};
+    WGA::GattCharacteristic powerCh{nullptr}, proReportCh{nullptr};
     for (auto svc : sr.Services()) {
         auto cr = svc.GetCharacteristicsAsync().get();
         if (cr.Status() != WGA::GattCommunicationStatus::Success) continue;
         for (auto ch : cr.Characteristics()) {
             if (ch.Uuid() == winrt::guid(BLE_INPUT_UUID)) inputCh = ch;
+            if (ch.Uuid() == winrt::guid(BLE_POWER_UUID)) powerCh = ch;
+            if (ch.Uuid() == winrt::guid(BLE_PRO_REPORT_UUID)) proReportCh = ch;
             if (ch.Uuid() == winrt::guid(BLE_WRITE_UUID)) writeCh = ch;
             if (ch.Uuid() == winrt::guid(BLE_VIB_UUID))   vibCh   = ch;
         }
@@ -1027,6 +1035,7 @@ static bool BleConnect() {
 
     g_bleDevice = device;
     g_bleInput  = inputCh;
+    g_blePower  = powerCh ? powerCh : proReportCh;
     g_bleWrite  = writeCh;
     g_bleVib    = vibCh;
     AppLog(vibCh ? "[BLE] Vibration characteristic found — rumble available"
@@ -1052,7 +1061,61 @@ static void BleInitController() {
     BleWriteCmd({0x09,0x91,0x01,0x07,0x00,0x08,0x00,0x00, 0x01, 0x00,0x00,0x00,0x00,0x00,0x00,0x00});
 }
 
+// These notify-only reports arrive at gamepad polling rates. Briefly sample
+// their two-byte header and leave the main input/motion subscription alone.
+static void PollBleBattery(std::stop_token stop, WGA::GattCharacteristic power) {
+    struct Sample {
+        std::mutex mutex;
+        std::condition_variable_any ready;
+        int level = -1;
+    };
+    auto sample = std::make_shared<Sample>();
+    using Cccd = WGA::GattClientCharacteristicConfigurationDescriptorValue;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        auto handler = power.ValueChanged(winrt::auto_revoke, [sample](auto const&, auto const& event) {
+            auto data = event.CharacteristicValue();
+            if (data.Length() < 2) return;
+            auto reader = WSS::DataReader::FromBuffer(data);
+            reader.ReadByte(); // report counter
+            const int level = Switch2BatteryLevel(reader.ReadByte());
+            if (level < 0) return;
+            std::lock_guard lock(sample->mutex);
+            sample->level = level;
+            sample->ready.notify_one();
+        });
+        while (!stop.stop_requested()) {
+            {
+                std::lock_guard lock(sample->mutex);
+                sample->level = -1;
+            }
+            const auto status = power.WriteClientCharacteristicConfigurationDescriptorAsync(Cccd::Notify).get();
+            if (status == WGA::GattCommunicationStatus::Success) {
+                {
+                    std::unique_lock lock(sample->mutex);
+                    sample->ready.wait_for(lock, stop, std::chrono::seconds(2),
+                                           [&] { return sample->level >= 0; });
+                    g_batteryLevel.store(sample->level);
+                }
+                if (power.WriteClientCharacteristicConfigurationDescriptorAsync(Cccd::None).get()
+                    != WGA::GattCommunicationStatus::Success) break;
+            } else {
+                g_batteryLevel.store(-1);
+            }
+            std::unique_lock lock(sample->mutex);
+            sample->ready.wait_for(lock, stop, std::chrono::seconds(30), [] { return false; });
+        }
+    } catch (winrt::hresult_error const&) {
+        AppLog("[BLE] Battery notifications unavailable.");
+    }
+    g_batteryLevel.store(-1);
+}
+
 static void BleDisconnect() {
+    if (g_batteryThread.joinable()) {
+        g_batteryThread.request_stop();
+        g_batteryThread.join();
+    }
     try {
         if (g_bleInput) {
             g_bleInput.ValueChanged(g_bleToken);
@@ -1069,6 +1132,7 @@ static void BleDisconnect() {
     } catch (...) {}
     g_bleLinkToken = {};
     g_bleInput  = nullptr;
+    g_blePower  = nullptr;
     g_bleWrite  = nullptr;
     g_bleVib    = nullptr;
     g_bleDevice = nullptr;
@@ -1368,13 +1432,9 @@ static void ReadLoop(HANDLE hDev, PVIGEM_CLIENT vigem) {
 
         uint8_t reportId = buf[0];
 
-        // ProCon2 USB battery: the 0x09 report has no voltage field — byte 2 is
-        // a Power-Info byte, bits 2-5 = charge level 0-9 (bits 0-1 = charging
-        // flags). Layout documented by Switch2Connect. Synthesize a voltage so
-        // the shared mv→percent mapping lands on level/9 (0% .. 100%).
+        // USB includes the report ID before the counter and Power Info byte.
         if (reportId == 0x09 && g_model == ControllerModel::ProCon2 && bytesRead >= 3) {
-            int level = std::min((buf[2] >> 2) & 0x0F, 9);
-            g_batteryMv.store(3300 + level * 850 / 9, std::memory_order_relaxed);
+            g_batteryLevel.store(Switch2BatteryLevel(buf[2]), std::memory_order_relaxed);
         }
 
         if (loggedReports < 3) {
@@ -1586,7 +1646,7 @@ static void DoConnect() {
                 }
                 RegisterRumble(g_pad);
 
-                g_batteryMv.store(0);
+                g_batteryLevel.store(-1);
                 g_emulationOn.store(true);
                 g_bleNeutralSent.store(false);
                 g_running.store(true, std::memory_order_release);
@@ -1607,10 +1667,8 @@ static void DoConnect() {
                         rdr.ReadBytes(buf);
                         if (buf.size() < 0x3C) return;
 
-                        // Battery voltage lives at bytes 31-32 (mV, little-endian)
                         std::lock_guard<std::mutex> padLk(g_padMutex);
                         if (!g_running || generation != g_bleGeneration) return;
-                        g_batteryMv.store(buf[31] | (buf[32] << 8), std::memory_order_relaxed);
 
                         if (g_dsuServer.IsRunning()) {
                             g_dsuServer.UpdateController(0, GenerateProControllerReport(buf, MotionProfile::SwitchEmu));
@@ -1646,6 +1704,7 @@ static void DoConnect() {
                 if (status != WGA::GattCommunicationStatus::Success)
                     throw winrt::hresult_error(E_FAIL, L"Controller input notification subscription failed.");
 
+                if (g_blePower) g_batteryThread = std::jthread(PollBleBattery, g_blePower);
                 g_rumbleThread = std::thread(RumbleLoop);
                 SetStatus("Connected via Bluetooth.");
                 if (g_dsuEnabled) {
@@ -1800,7 +1859,7 @@ static void DoConnect() {
                 SetStatus("Connected — bulk mode (vendor pipe).");
                 break;
         }
-        g_batteryMv.store(0);
+        g_batteryLevel.store(-1);
         g_emulationOn.store(true);
         g_running.store(true, std::memory_order_release);
         g_readThread   = std::thread(ReadLoop, hDev, g_vigem);
@@ -1848,7 +1907,7 @@ static void DoDisconnect() {
     g_dsuServer.Stop();
     g_inputSource  = InputSource::None;
     g_hidExclusive = false;
-    g_batteryMv.store(0);
+    g_batteryLevel.store(-1);
     ClearLive();
     SaveSettings();
     AppLog("[CONNECT] Disconnected");
@@ -2003,17 +2062,17 @@ static bool PrimaryButton(const char* label, float width) {
 
 // Reserve exactly one frame of height, so the labels, glyphs and action buttons
 // have the same center line. On narrow windows the actions get a centered row.
-static void StatusRow(bool on, const char* connection, const char* output, int mv) {
+static void StatusRow(bool on, const char* connection, const char* output, int level) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const char* state = on ? "Active" : "Paused";
     const float gap = style.ItemSpacing.x;
     const float dividerWidth = 2.f * gap + 1.f;
     const float dotWidth = 10.f + gap;
     const float batteryWidth = 26.f;
-    const bool hasBattery = mv > 1000;
-    const int pct = std::clamp((mv - 3300) * 100 / 850, 0, 100);
+    const bool hasBattery = level >= 0;
+    const int pct = (level * 100 + 4) / 9;
     char percent[8];
-    snprintf(percent, sizeof(percent), "%d%%", pct);
+    snprintf(percent, sizeof(percent), "~%d%%", pct);
     float infoWidth = dotWidth + ImGui::CalcTextSize(state).x + ImGui::CalcTextSize(connection).x
                     + ImGui::CalcTextSize(output).x + 2.f * dividerWidth;
     if (hasBattery) infoWidth += dividerWidth + batteryWidth + gap + ImGui::CalcTextSize(percent).x;
@@ -2641,7 +2700,7 @@ static void DrawRunningScreen() {
     ImGui::BeginChild("Connection status", {0,0}, ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
     bool on = g_emulationOn.load();
     ui::StatusRow(on, g_connMode == ConnectionMode::Usb ? "USB" : "Bluetooth",
-                  g_target == EmulationTarget::Xbox360 ? "Xbox 360" : "DualShock 4", g_batteryMv.load());
+                  g_target == EmulationTarget::Xbox360 ? "Xbox 360" : "DualShock 4", g_batteryLevel.load());
     if (ImGui::Button(on ? "Pause" : "Resume")) {
         std::lock_guard lock(g_padMutex);
         g_emulationOn.store(!on);
@@ -2709,6 +2768,11 @@ static void DrawRunningScreen() {
         }
         if (ImGui::BeginTabItem("Diagnostics")) {
             ui::Hint(GetStatus().c_str());
+            if (g_model == ControllerModel::ProCon2) {
+                const int level = g_batteryLevel.load();
+                if (level >= 0) ImGui::Text("Battery level reported by controller: %d/9", level);
+                else ImGui::TextDisabled("Battery level unavailable");
+            }
             DrawLog(true);
             ImGui::EndTabItem();
         }
