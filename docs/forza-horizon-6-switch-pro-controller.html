@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forza Horizon 6: Switch Pro Controller A button fix on PC</title>
+<meta name="description" content="If Forza Horizon 6 shows controller prompts but A won’t start the game, set up Xbox 360 output and optional HidHide with connectyourpro on Windows.">
+<link rel="canonical" href="https://connectyour.pro/forza-horizon-6-switch-pro-controller.html">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="connectyourpro">
+<meta property="og:url" content="https://connectyour.pro/forza-horizon-6-switch-pro-controller.html">
+<meta property="og:title" content="Forza Horizon 6: Switch Pro Controller A button fix on PC">
+<meta property="og:description" content="If Forza Horizon 6 shows controller prompts but A won’t start the game, set up Xbox 360 output and optional HidHide with connectyourpro on Windows.">
+<meta property="og:image" content="https://connectyour.pro/shots/dashboard.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="/site.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Forza Horizon 6: Switch Pro Controller A button fix on PC",
+  "description": "If Forza Horizon 6 shows controller prompts but A won’t start the game, set up Xbox 360 output and optional HidHide with connectyourpro on Windows.",
+  "url": "https://connectyour.pro/forza-horizon-6-switch-pro-controller.html",
+  "author": {
+    "@type": "Organization",
+    "name": "connectyourpro",
+    "url": "https://connectyour.pro/"
+  },
+  "image": "https://connectyour.pro/shots/dashboard.jpg"
+}
+</script>
+</head>
+<body>
+<nav aria-label="Main"><div class="wrap nav-in">
+  <a class="logo" href="/">connectyour<b>pro</b></a>
+  <div class="nav-links"><a href="/#features">What’s new</a><a href="/guide.html">Setup guide</a><a href="https://github.com/KW0j/connectyourpro">GitHub</a></div>
+</div></nav>
+<main class="article">
+  <header><a class="kicker" href="/guide.html">Windows controller guide</a><h1>Switch Pro Controller won’t start Forza Horizon 6?</h1>
+  <p class="lead">If holding A changes the prompt to “A” but releasing it brings back the keyboard prompts, the game may be seeing both the physical Nintendo pad and the virtual Xbox pad.</p></header>
+  <section><h2>Check what Windows receives</h2><p>Close Forza. In connectyourpro, choose your controller and connection, select <strong>Xbox 360</strong> and press <strong>Connect</strong>. Press A in Button map. Then open <strong>Win + R</strong>, enter <code>joy.cpl</code> and check the Xbox 360 controller under <strong>Properties → Test</strong>. If the virtual pad doesn’t respond here, <a href="/guide.html#troubleshooting">check the connection first</a>.</p></section>
+  <section><h2>Give Forza a single Xbox controller</h2><ol>
+    <li>Leave the Nintendo controller plugged in and close connectyourpro. Run the <a href="https://github.com/KW0j/connectyourpro/releases/tag/v1.2.0">1.2.0 Windows installer</a> and select <strong>Hide connected Nintendo controllers from games with HidHide</strong>. This option is available on x64 Windows.</li>
+    <li>Restart Windows if setup asks. Reconnect the controller and launch the installed copy of connectyourpro. The installer gives that copy permission to read the physical pad.</li>
+    <li>Select <strong>Xbox 360 → Connect</strong>, then start Forza again. Press the button mapped to Xbox A at the title screen.</li>
+  </ol><p>In our wired Switch 2 Pro Controller test, A changed the prompt before this setup. After enabling HidHide and restarting Forza, A opened the game.</p></section>
+  <section><h2>Another USB port, controller or game?</h2><p>With the pad connected, open <strong>Configure game compatibility</strong> from the connectyourpro Start menu folder. To make the physical pad visible to other games again, choose <strong>Restore Nintendo controllers</strong> and reconnect it. Hiding applies even while connectyourpro is closed.</p></section>
+  <a href="/guide.html">Full USB and Bluetooth setup guide →</a>
+</main>
+<footer><div class="wrap"><a href="/">connectyourpro</a> · <a href="https://github.com/KW0j/connectyourpro/releases/tag/v1.2.0">Version 1.2.0 release notes</a></div></footer>
+</body>
+</html>

@@ -17,10 +17,9 @@
 
 ---
 
-The Switch 2 Pro Controller does nothing when you plug it into a PC - it waits for a
-proprietary activation sequence that only the console normally sends. **connectyourpro
-performs that activation automatically** and turns the controller into a standard
-Xbox 360 (XInput) or DualShock 4 gamepad that every PC game understands.
+connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and presents either generation to supported games as an Xbox 360 (XInput) or DualShock 4 controller.
+
+**New in 1.2.0** — Model-specific live maps, configurable Capture and C shortcuts, program launching and optional HidHide setup for double input. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.2.0) · [Forza Horizon 6 setup and tested A-button fix](https://connectyour.pro/forza-horizon-6-switch-pro-controller.html)
 
 ## Features
 
@@ -30,7 +29,7 @@ Xbox 360 (XInput) or DualShock 4 gamepad that every PC game understands.
 - Shows up in games as **Xbox 360 (XInput)** or **DualShock 4** - switchable in the app
 - **Live controller test view**
 - **Button remapping**
-- **DSU server** (Cemuhook protocol) - gyro/motion for Dolphin, Cemu and other emulators
+- **DSU server** (Cemuhook protocol) - gyro/motion for Dolphin, Cemu and other emulators with Pro Controller 2 over Bluetooth LE.
 
 ## Installation
 
@@ -39,6 +38,19 @@ Xbox 360 (XInput) or DualShock 4 gamepad that every PC game understands.
 2. Run it - the installer also sets up the [ViGEmBus](https://github.com/nefarius/ViGEmBus)
    driver (required for virtual gamepads) if it's not present.
 3. Launch connectyourpro, pick your controller, connection and output type, hit **Connect**.
+
+If a game detects both your Nintendo controller and the emulated pad, plug in the
+controller and select **Hide connected Nintendo controllers from games with HidHide**
+in setup (Windows x64). Setup allows the installed connectyourpro executable to read
+the physical controller and hides its gamepad interface from other applications.
+Reconnect the pad after setup, select Xbox 360 in connectyourpro, then restart the game.
+If Windows requests a reboot, restart before testing.
+
+For another controller or USB port, run **Configure game compatibility** from the
+connectyourpro Start menu folder with the pad connected. Hiding also applies while
+connectyourpro is closed. **Restore Nintendo controllers** removes the rules added by
+connectyourpro. Uninstalling connectyourpro runs the same cleanup and leaves the
+shared HidHide driver installed.
 
 ### Bluetooth notes
 
@@ -50,23 +62,25 @@ Xbox 360 (XInput) or DualShock 4 gamepad that every PC game understands.
 
 ## Building from source
 
-Requirements: Visual Studio 2022 (Desktop C++ workload, Windows SDK), CMake.
+Install Visual Studio 2022 with Desktop development with C++, a Windows SDK, CMake 3.21+ and Ninja. Run the command below from the repository root. For a standalone Build Tools installation set `CYP_VS_ROOT` to its directory, or use an x64 Developer Command Prompt.
 
 ```bat
 build_release.bat
 ```
 
+The script runs the controller mapping and DSU loopback tests. With ViGEmBus installed, run `build\controller_tests.exe --driver` to verify virtual device creation, input updates and removal. User settings are saved in `%LOCALAPPDATA%\connectyourpro\connectyourpro.ini`. The first launch imports a previous INI from the working directory or the executable directory.
+
 The executable lands in `build\testapp.exe`. The installer script lives in
 `installer\connectyourpro.iss` (Inno Setup 6; drop the ViGEmBus setup exe into
-`installer\redist\ViGEmBus_Setup.exe` before compiling).
+`installer\redist\ViGEmBus_Setup.exe` and run `installer\fetch-hidhide.ps1` before compiling).
 
 ## FAQ
 
 **The "Pro Controller" entry in Windows game controllers shows random button clicks.**
 
 That's the *physical* controller - after activation it speaks a protocol Windows doesn't
-understand, so the built-in test panel shows garbage. Games use the virtual
-**Xbox 360 Controller** instead. Ignore the Pro Controller entry.
+understand, so the built-in test panel can show spurious input. If the game also
+reads that device, enable the optional HidHide integration under Installation.
 
 **The controller stopped connecting at all.**
 
