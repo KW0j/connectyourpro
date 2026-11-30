@@ -78,6 +78,13 @@ static bool TestDriver() {
 }
 
 int main(int argc, char** argv) {
+    for (unsigned byte = 0; byte <= 255; ++byte) {
+        const int level = (byte % 64) / 4;
+        if (Switch2BatteryLevel(static_cast<uint8_t>(byte)) != (level < 10 ? level : -1)) {
+            std::cerr << "Switch 2 Power Info decoding failed\n";
+            return 1;
+        }
+    }
     if (!TestSystemButtons()) { std::cerr << "System button mapping failed\n"; return 1; }
     if (!TestPhysicalButtons()) { std::cerr << "Physical button mapping failed\n"; return 1; }
     if (argc == 2 && std::string(argv[1]) == "--driver" && !TestDriver()) {
