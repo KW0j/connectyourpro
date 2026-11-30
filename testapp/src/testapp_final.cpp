@@ -2068,14 +2068,15 @@ static void StatusRow(bool on, const char* connection, const char* output, int l
     const float gap = style.ItemSpacing.x;
     const float dividerWidth = 2.f * gap + 1.f;
     const float dotWidth = 10.f + gap;
-    const float batteryWidth = 26.f;
+    constexpr int segments = 9;
+    constexpr float cell = 4.f, cellGap = 1.5f, inset = 3.f;
+    constexpr float bodyWidth = 2 * inset + segments * cell + (segments - 1) * cellGap;
+    constexpr float helpRadius = 8.f;
+    const float batteryWidth = bodyWidth + 4.f + gap + 2 * helpRadius;
     const bool hasBattery = level >= 0;
-    const int pct = (level * 100 + 4) / 9;
-    char percent[8];
-    snprintf(percent, sizeof(percent), "~%d%%", pct);
     float infoWidth = dotWidth + ImGui::CalcTextSize(state).x + ImGui::CalcTextSize(connection).x
                     + ImGui::CalcTextSize(output).x + 2.f * dividerWidth;
-    if (hasBattery) infoWidth += dividerWidth + batteryWidth + gap + ImGui::CalcTextSize(percent).x;
+    if (hasBattery) infoWidth += dividerWidth + batteryWidth;
     const float actionsWidth = ImGui::CalcTextSize(on ? "Pause" : "Resume").x
                              + ImGui::CalcTextSize("Disconnect").x + 4.f * style.FramePadding.x + gap;
     const float available = ImGui::GetContentRegionAvail().x;
@@ -2107,15 +2108,30 @@ static void StatusRow(bool on, const char* connection, const char* output, int l
     label(output, TEXT_DIM);
     if (hasBattery) {
         divider();
-        dl->AddRect({x,cy-6}, {x+22,cy+6}, ImGui::GetColorU32(TEXT_DIM), 3.f);
-        dl->AddRectFilled({x+23,cy-2.5f}, {x+25,cy+2.5f}, ImGui::GetColorU32(TEXT_DIM), 1.f);
-        if (pct > 0)
-            dl->AddRectFilled({x+2,cy-4}, {x+2+18.f*pct/100.f,cy+4},
-                              ImGui::GetColorU32(pct > 30 ? GREEN : pct > 10 ? ORANGE : RED), 1.5f);
-        x += batteryWidth + gap;
-        label(percent, TEXT_MAIN);
+        ImGui::Dummy({x - pos.x, frameHeight});
+        ImGui::SameLine(0.f, 0.f);
+        ImGui::InvisibleButton("Battery level##help", {batteryWidth, frameHeight}, ImGuiButtonFlags_EnableNav);
+        const bool showHelp = ImGui::IsItemHovered() || (ImGui::IsItemFocused() && ImGui::GetIO().NavVisible);
+        x = ImGui::GetItemRectMin().x;
+        const ImU32 outline = ImGui::GetColorU32(TEXT_DIM);
+        const ImU32 filled = ImGui::GetColorU32(level <= 1 ? RED : level <= 2 ? ORANGE : GREEN);
+        const ImU32 empty = ImGui::GetColorU32(ImGuiCol_TextDisabled, .35f);
+        dl->AddRect({x,cy-7}, {x+bodyWidth,cy+7}, outline, 3.f);
+        dl->AddRectFilled({x+bodyWidth+1,cy-3}, {x+bodyWidth+4,cy+3}, outline, 1.f);
+        for (int i = 0; i < segments; ++i) {
+            const float start = x + inset + i * (cell + cellGap);
+            dl->AddRectFilled({start,cy-4}, {start+cell,cy+4}, i < level ? filled : empty, 1.f);
+        }
+        const float helpX = x + batteryWidth - helpRadius;
+        const ImU32 ink = showHelp ? ImGui::GetColorU32(TEXT_MAIN) : outline;
+        dl->AddCircle({helpX,cy}, helpRadius - 1.f, ink);
+        const ImVec2 glyph = ImGui::CalcTextSize("?");
+        dl->AddText({std::round(helpX-glyph.x*.5f),std::round(cy-glyph.y*.5f)}, ink, "?");
+        if (showHelp)
+            ImGui::SetTooltip("Battery level: %d of %d\nOne bar per level reported by the controller.\n0 is empty and 9 is the highest level.", level, segments);
+    } else {
+        ImGui::Dummy({infoWidth, frameHeight});
     }
-    ImGui::Dummy({infoWidth, frameHeight});
     if (inlineActions) ImGui::SameLine(0.f, sectionGap);
     else ImGui::SetCursorPosX(left + std::max(0.f, (available - actionsWidth) * .5f));
 }
