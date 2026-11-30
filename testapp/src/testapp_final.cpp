@@ -2696,6 +2696,10 @@ static void DrawRunningScreen() {
                 SaveSettings();
             }
             if (!g_launchError.empty()) ImGui::TextWrapped("%s", g_launchError.c_str());
+            ImGui::Spacing();
+            constexpr const char* supportLabel = "Buy me a coffee";
+            ui::CenterNext(ImGui::CalcTextSize(supportLabel).x);
+            ImGui::TextLinkOpenURL(supportLabel, "https://buymeacoffee.com/connectyourpro");
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Motion & rumble")) {
