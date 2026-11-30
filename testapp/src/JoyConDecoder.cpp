@@ -614,7 +614,7 @@ DS4_REPORT_EX GenerateProControllerReport(const std::vector<uint8_t>& buffer, Mo
     if (state & BUTTON_R_SHOULDER) report.Report.wButtons |= DS4_BUTTON_SHOULDER_RIGHT;
     if (state & BUTTON_L_THUMB)    report.Report.wButtons |= DS4_BUTTON_THUMB_LEFT;
     if (state & BUTTON_R_THUMB)    report.Report.wButtons |= DS4_BUTTON_THUMB_RIGHT;
-    if (state & BUTTON_BACK)       report.Report.bSpecial |= DS4_SPECIAL_BUTTON_TOUCHPAD;
+    if (state & BUTTON_BACK)       report.Report.wButtons |= DS4_BUTTON_SHARE;
     if (state & BUTTON_START)      report.Report.wButtons |= DS4_BUTTON_OPTIONS;
     if (state & BUTTON_GUIDE)      report.Report.bSpecial |= DS4_SPECIAL_BUTTON_PS;
 
@@ -743,7 +743,6 @@ DS4_REPORT_EX GenerateSwitch2ProReport(const std::vector<uint8_t>& buffer, Motio
     if (b2 & 0x40) report.Report.wButtons |= DS4_BUTTON_SHARE;         // Minus
     if (b2 & 0x80) report.Report.wButtons |= DS4_BUTTON_THUMB_LEFT;    // LStick
     if (b3 & 0x01) report.Report.bSpecial |= DS4_SPECIAL_BUTTON_PS;       // Home
-    if (b3 & 0x02) report.Report.bSpecial |= DS4_SPECIAL_BUTTON_TOUCHPAD; // Capture
 
     // D-Pad
     bool dUp    = (b2 & 0x08) != 0;
@@ -820,7 +819,7 @@ XUSB_REPORT GenerateSwitch2ProXboxReport(const std::vector<uint8_t>& buffer)
     if (b2 & 0x40) r.wButtons |= XUSB_GAMEPAD_BACK;           // Minus
     if (b2 & 0x80) r.wButtons |= XUSB_GAMEPAD_LEFT_THUMB;     // LStick
 
-    // Home → not mapped (XUSB_GAMEPAD_GUIDE triggers Xbox overlay and breaks games)
+    if (b3 & 0x01) r.wButtons |= XUSB_GAMEPAD_GUIDE;
 
     // Sticks: 12-bit (0-4095, center ~2048) → Xbox SHORT (-32768..32767)
     // Circular deadzone: apply on vector magnitude, not per-axis.
@@ -887,7 +886,7 @@ XUSB_REPORT GenerateProControllerXboxReport(const std::vector<uint8_t>& buffer)
     if (state & BUTTON_DPAD_DOWN)  r.wButtons |= XUSB_GAMEPAD_DPAD_DOWN;
     if (state & BUTTON_DPAD_LEFT)  r.wButtons |= XUSB_GAMEPAD_DPAD_LEFT;
     if (state & BUTTON_DPAD_RIGHT) r.wButtons |= XUSB_GAMEPAD_DPAD_RIGHT;
-    // Home → not mapped (avoids Xbox overlay)
+    if (state & BUTTON_GUIDE) r.wButtons |= XUSB_GAMEPAD_GUIDE;
 
     // Sticks: 0x30 format, buf[10-12]=left, buf[13-15]=right
     // Nintendo 0x30 convention: pushing UP → raw increases → positive ly

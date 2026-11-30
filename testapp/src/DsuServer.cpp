@@ -255,6 +255,14 @@ bool DsuServer::Start(uint16_t port)
         return false;
     }
 
+    DWORD recvTimeout = 150;
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout)) == SOCKET_ERROR) {
+        closesocket(sock);
+        WSACleanup();
+        return false;
+    }
+    { std::lock_guard lock(controllersMutex_); controllers_ = {}; }
+    { std::lock_guard lock(clientMutex_); client_ = {}; }
     socket_ = static_cast<uintptr_t>(sock);
     running_.store(true);
     serverThread_ = std::thread([this]() {
@@ -296,6 +304,7 @@ bool DsuServer::Start(uint16_t port)
                 }
             }
             else if (messageType == kMsgControllerData) {
+                if (received < 22) continue;
                 uint8_t slot = 0;
                 const uint8_t flags = buffer[20];
                 if (received >= 22 && (buffer[20] & 0x01)) {
@@ -340,14 +349,9 @@ void DsuServer::Stop()
         return;
     }
 
-    if (socket_ != ~uintptr_t{ 0 }) {
-        closesocket(static_cast<SOCKET>(socket_));
-        socket_ = ~uintptr_t{ 0 };
-    }
-
-    if (serverThread_.joinable()) {
-        serverThread_.join();
-    }
+    if (serverThread_.joinable()) serverThread_.join();
+    closesocket(static_cast<SOCKET>(socket_));
+    socket_ = ~uintptr_t{ 0 };
 
     WSACleanup();
 }

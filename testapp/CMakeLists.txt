@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(testapp LANGUAGES CXX)
+project(testapp LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -26,6 +26,7 @@ include_directories(
 
 # Final version — built-in procon2tool init (WinUSB vendor interface)
 set(TESTAPP_SOURCES
+  assets/connectyourpro.rc
   src/testapp_final.cpp
   src/JoyConDecoder.cpp
   src/DsuServer.cpp
@@ -33,6 +34,9 @@ set(TESTAPP_SOURCES
 )
 
 add_executable(testapp WIN32 ${TESTAPP_SOURCES})
+target_include_directories(testapp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/assets)
+set_property(SOURCE assets/connectyourpro.rc APPEND PROPERTY OBJECT_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/assets/connectyourpro.ico")
 
 # Previous experimental version (src/testapp.cpp), preserved as a separate executable
 add_executable(testapp_old WIN32
@@ -96,4 +100,15 @@ if(MSVC)
 else()
   target_compile_options(testapp PRIVATE -Wall -Wextra -pedantic)
   target_compile_options(dsu_pointer_tester PRIVATE -Wall -Wextra -pedantic)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(controller_tests tests/controller_tests.cpp src/JoyConDecoder.cpp)
+  target_link_directories(controller_tests PRIVATE ${CMAKE_SOURCE_DIR}/lib)
+  target_link_libraries(controller_tests PRIVATE ViGEmClient setupapi)
+  add_test(NAME controller_mapping COMMAND controller_tests)
+  add_executable(dsu_tests tests/dsu_tests.cpp src/DsuServer.cpp)
+  target_link_libraries(dsu_tests PRIVATE ws2_32)
+  add_test(NAME dsu_motion_stream COMMAND dsu_tests)
 endif()

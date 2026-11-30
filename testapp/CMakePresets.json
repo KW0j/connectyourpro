@@ -1,0 +1,11 @@
+{
+  "version": 3,
+  "configurePresets": [{
+    "name": "windows-x64-release",
+    "generator": "Ninja",
+    "binaryDir": "${sourceDir}/../build",
+    "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "BUILD_TESTING": "ON" }
+  }],
+  "buildPresets": [{ "name": "windows-x64-release", "configurePreset": "windows-x64-release", "targets": ["testapp", "controller_tests", "dsu_tests"] }],
+  "testPresets": [{ "name": "windows-x64-release", "configurePreset": "windows-x64-release", "output": { "outputOnFailure": true } }]
+}
