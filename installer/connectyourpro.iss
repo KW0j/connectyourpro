@@ -5,7 +5,7 @@
 ; and redist\ViGEmBus_Setup.exe (ViGEmBus 1.22.0 from nefarius/ViGEmBus releases).
 
 #define MyAppName "connectyourpro"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.2.1"
 #define MyAppPublisher "connectyourpro"
 #define MyAppURL "https://connectyour.pro"
 #define MyAppExeName "connectyourpro.exe"
