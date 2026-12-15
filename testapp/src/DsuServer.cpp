@@ -374,8 +374,15 @@ void DsuServer::SetControllerConnected(uint8_t slot, bool connected)
     }
 }
 
+DsuMotionSample DsuServer::BluetoothMotion(const DS4_REPORT_EX& report) {
+    const auto& r = report.Report;
+    constexpr float gyroScale = 360.f / 48000.f;
+    return {r.wAccelX / 4096.f, r.wAccelY / 4096.f, r.wAccelZ / 4096.f,
+            r.wGyroX * gyroScale, r.wGyroY * gyroScale, r.wGyroZ * gyroScale};
+}
+
 void DsuServer::UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool connected,
-                                 const DsuMotionSample* usbMotion)
+                                 const DsuMotionSample* motion, bool wired)
 {
     if (slot >= controllers_.size()) {
         return;
@@ -386,12 +393,8 @@ void DsuServer::UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool
         std::lock_guard<std::mutex> lock(controllersMutex_);
         auto& state = controllers_[slot];
         state.report = report;
-        const auto& r = report.Report;
-        constexpr float gyroScale = 360.f / 48000.f;
-        state.motion = usbMotion ? *usbMotion : DsuMotionSample{
-            r.wAccelX / 4096.f, r.wAccelY / 4096.f, r.wAccelZ / 4096.f,
-            r.wGyroX * gyroScale, r.wGyroY * gyroScale, r.wGyroZ * gyroScale};
-        state.connectionType = usbMotion ? 1 : 2;
+        state.motion = motion ? *motion : BluetoothMotion(report);
+        state.connectionType = motion && wired ? 1 : 2;
         state.motionTime = NowMicros();
         state.connected = connected;
         ++state.packetCounter;

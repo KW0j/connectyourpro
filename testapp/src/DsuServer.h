@@ -22,7 +22,8 @@ public:
 
     void SetControllerConnected(uint8_t slot, bool connected = true);
     void UpdateController(uint8_t slot, const DS4_REPORT_EX& report, bool connected = true,
-                          const DsuMotionSample* usbMotion = nullptr);
+                          const DsuMotionSample* motion = nullptr, bool wired = true);
+    static DsuMotionSample BluetoothMotion(const DS4_REPORT_EX& report);
 
     struct ControllerState {
         DS4_REPORT_EX report{};

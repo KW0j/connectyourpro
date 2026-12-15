@@ -19,7 +19,7 @@
 
 connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and presents either generation to supported games as an Xbox 360 (XInput) or DualShock 4 controller.
 
-**New in 1.2.3** — Stream Switch 2 Pro Controller motion over USB, minimize to the Windows tray, and see the battery level reported by the controller over Bluetooth. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.2.3)
+**New in 1.3.0** — Tune stick dead zones, preview gyro movement in 3D and map GL, GR, ZL and ZR. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.3.0)
 
 ## Features
 
@@ -28,8 +28,13 @@ connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and pre
 - Built-in activation based on [procon2tool](https://handheldlegend.github.io/procon2tool/)
 - Shows up in games as **Xbox 360 (XInput)** or **DualShock 4** - switchable in the app
 - **Live controller test view**
-- **Button remapping**
+- **Button remapping** — Map ZL and ZR on both models. On Switch 2 Pro, bind GL and GR to controller buttons, keyboard shortcuts or programs.
+- **Stick calibration** — Center both sticks and adjust each dead zone independently. [Calibration guide](https://connectyour.pro/guide.html#stick-drift)
 - **DSU server** (Cemuhook protocol) - gyro and accelerometer for Dolphin, Cemu and other emulators with Pro Controller 2 over USB or Bluetooth LE. Enable **Motion & rumble → Gyro (DSU)** and connect the emulator to `127.0.0.1:26760`.
+
+## Updates
+
+Starting in 1.3.0, the app checks [the latest version number](https://connectyour.pro/version.txt) once at startup. When a newer version is available, a dismissible notice links to the website. Downloads and installation remain manual. The app works offline.
 
 ## Installation
 

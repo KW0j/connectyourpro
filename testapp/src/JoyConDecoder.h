@@ -1,4 +1,5 @@
 #pragma once
+#include "InputTuning.h"
 #include <vector>
 #include <utility>
 #include <cstdint>
@@ -17,6 +18,10 @@ inline int Switch2BatteryLevel(uint8_t powerInfo) {
     const int level = (powerInfo >> 2) & 0x0F;
     return level <= 9 ? level : -1;
 }
+
+Sticks ReadSticks(const uint8_t* data, bool classic);
+void SetSticks(XUSB_REPORT& r, const Sticks& sticks);
+void SetSticks(DS4_REPORT_EX& r, const Sticks& sticks);
 
 struct StickData {
     int16_t x;
@@ -57,12 +62,12 @@ const CalibrationProfile& GetActiveCalibration();
 
 DS4_REPORT_EX GenerateDS4Report(const std::vector<uint8_t>& buffer, JoyConSide side, JoyConOrientation orientation, MotionProfile profile = MotionProfile::Raw);
 DS4_REPORT_EX GenerateDualJoyConDS4Report(const std::vector<uint8_t>& leftBuffer, const std::vector<uint8_t>& rightBuffer, GyroSource gyroSource, MotionProfile profile = MotionProfile::Raw);
-DS4_REPORT_EX GenerateProControllerReport(const std::vector<uint8_t>& buffer, MotionProfile profile = MotionProfile::Raw);
+DS4_REPORT_EX GenerateProControllerReport(const std::vector<uint8_t>& buffer, MotionProfile profile = MotionProfile::Raw, const Sticks* sticks = nullptr);
 DS4_REPORT_EX GenerateNSOGCReport(const std::vector<uint8_t>& buffer);
-DS4_REPORT_EX GenerateSwitch2ProReport(const std::vector<uint8_t>& buffer, MotionProfile profile = MotionProfile::Raw);
-XUSB_REPORT   GenerateSwitch2ProXboxReport(const std::vector<uint8_t>& buffer);
+DS4_REPORT_EX GenerateSwitch2ProReport(const std::vector<uint8_t>& buffer, MotionProfile profile = MotionProfile::Raw, const Sticks* sticks = nullptr);
+XUSB_REPORT   GenerateSwitch2ProXboxReport(const std::vector<uint8_t>& buffer, const Sticks* sticks = nullptr);
 // Decodes Nintendo 0x30 full-report format (used with WinUSB raw access)
-XUSB_REPORT   GenerateProControllerXboxReport(const std::vector<uint8_t>& buffer);
+XUSB_REPORT   GenerateProControllerXboxReport(const std::vector<uint8_t>& buffer, const Sticks* sticks = nullptr);
 uint32_t ExtractButtonState(const std::vector<uint8_t>& buffer);
 std::pair<int16_t, int16_t> GetRawOpticalMouse(const std::vector<uint8_t>& buffer);
 StickData DecodeJoystick(const std::vector<uint8_t>& buffer, JoyConSide side, JoyConOrientation orientation);

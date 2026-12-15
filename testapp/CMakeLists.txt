@@ -66,6 +66,7 @@ target_link_libraries(testapp
         setupapi
         hid
         winusb
+        winhttp
         shell32
         winmm
         ViGEmClient

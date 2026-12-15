@@ -6,6 +6,20 @@
 
 enum SystemButton : uint8_t { HomeButton = 1, CaptureButton = 2, ChatButton = 4 };
 
+// Keep the decision for the entire press, including when Game Bar opens
+// while the user is still holding Guide.
+struct HomePress {
+    bool consumed = false;
+    bool update(bool xboxEnabled, bool down, bool rising, uint64_t observed, uint64_t now) {
+        if (!xboxEnabled || !down) consumed=false;
+        else if (rising) {
+            consumed=observed && now-observed<=350;
+            return consumed;
+        }
+        return false;
+    }
+};
+
 inline uint8_t DecodeSystemButtons(const uint8_t* data, size_t size, bool nativeUsb, bool secondGen) {
     if (size < 12) return 0;
     if (nativeUsb) {
@@ -31,7 +45,7 @@ inline bool ExtendedKey(int key) {
 // Keep only the key-downs we actually inserted, so releasing a shortcut
 // doesn't release modifiers the user was already holding on the keyboard.
 struct PressedKeys {
-    std::array<WORD, 5> keys{};
+    std::array<WORD, 8> keys{};
     UINT count = 0;
 
     bool contains(WORD key) const {
@@ -41,7 +55,7 @@ struct PressedKeys {
 
     void release() {
         if (!count) return;
-        INPUT events[5]{};
+        INPUT events[8]{};
         for (UINT i = 0; i < count; ++i) {
             auto key = keys[count - 1 - i];
             events[i].type = INPUT_KEYBOARD;
@@ -51,9 +65,41 @@ struct PressedKeys {
         count -= SendInput(count, events, sizeof(INPUT));
     }
 
+    // One ownership set for C, GL and GR, so overlapping chords share modifiers.
+    void sync(const std::array<KeyChord,3>& held) {
+        PressedKeys desired;
+        auto add = [&](WORD key) { if (!desired.contains(key)) desired.keys[desired.count++]=key; };
+        for (auto c : held) if (c.key) {
+            if (c.mods & MOD_CONTROL) add(VK_CONTROL);
+            if (c.mods & MOD_SHIFT) add(VK_SHIFT);
+            if (c.mods & MOD_ALT) add(VK_MENU);
+            if (c.mods & MOD_WIN) add(VK_LWIN);
+        }
+        for (auto c : held) if (c.key) add(WORD(c.key));
+        auto send=[](WORD k,bool up) {
+            INPUT event{};
+            event.type=INPUT_KEYBOARD;
+            event.ki.wVk=k;
+            event.ki.dwFlags=(up ? KEYEVENTF_KEYUP : 0) | (ExtendedKey(k) ? KEYEVENTF_EXTENDEDKEY : 0);
+            return SendInput(1,&event,sizeof(INPUT))==1;
+        };
+        for (UINT i=count; i>0; --i) {
+            WORD k=keys[i-1];
+            if (desired.contains(k) || !send(k,true)) continue;
+            for (UINT j=i; j<count; ++j) keys[j-1]=keys[j];
+            --count;
+        }
+        for (UINT i=0; i<desired.count && count<keys.size(); ++i) {
+            WORD k=desired.keys[i];
+            if (contains(k) || (GetAsyncKeyState(k)&0x8000) ||
+                (k==VK_LWIN && (GetAsyncKeyState(VK_RWIN)&0x8000))) continue;
+            if (send(k,false)) keys[count++]=k;
+        }
+    }
+
     void press(KeyChord chord, const PressedKeys& other) {
         if (count || !chord.key || other.contains(WORD(chord.key)) || (GetAsyncKeyState(chord.key) & 0x8000)) return;
-        INPUT events[5]{};
+        INPUT events[8]{};
         auto add = [&](WORD key) {
             if (contains(key) || other.contains(key) || (GetAsyncKeyState(key) & 0x8000)) return;
             keys[count] = key;

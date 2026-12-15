@@ -118,6 +118,7 @@ article a,.lead a{color:#ff8983;text-decoration:underline;text-underline-offset:
     <a href="#steam">Using it with Steam</a>
     <a href="#emulators">Gyro in emulators (Dolphin, Cemu)</a>
     <a href="#shortcuts">Home, Capture and C</a>
+    <a href="#stick-drift">Stick drift</a>
     <a href="#troubleshooting">Troubleshooting</a>
     <a href="/forza-horizon-6-switch-pro-controller.html">Forza Horizon 6 controller fix</a>
   </div>
@@ -221,6 +222,29 @@ article a,.lead a{color:#ff8983;text-decoration:underline;text-underline-offset:
   <h2>Home, Capture and C on Windows</h2>
   <p>Home sends the Xbox button in Xbox 360 mode and the PS button in DualShock 4 mode. Capture defaults to <strong>Win + Print Screen</strong>. The Switch 2 C button starts unassigned.</p>
   <p>In <strong>Button map</strong>, click Capture or C on the controller diagram. Choose a keyboard shortcut or <strong>Launch program</strong> and select an executable or Windows shortcut. For example, select your Discord shortcut to open it with C.</p>
+</section>
+
+<section id="paddles">
+  <h2>Map GL, GR, ZL and ZR in connectyourpro 1.3.0</h2>
+  <p>Click GL or GR on the Switch 2 Pro grips in <strong>Button map</strong>. Select <strong>Controller</strong> to duplicate a button such as L or R, <strong>Keyboard</strong> for a shortcut, or <strong>Launch program</strong> for an app. Choose <strong>Save</strong>. Both rear buttons start unassigned.</p>
+  <p>Click the ZL or ZR strip above a bumper to change its output. To swap a bumper and a trigger, map each to the other.</p>
+  <p>Enable <strong>Gyro (DSU)</strong> to see a relative 3D view of the streamed rotation. <strong>Center view</strong> sets a new reference pose for the preview. Switch <strong>Swap yaw and roll</strong> to compare the two interpretations of the same movement.</p>
+</section>
+
+<section id="stick-drift">
+  <h2>How to check for Pro Controller stick drift on PC</h2>
+  <p>A green ring can indicate movement or a pressed stick button. A stick that rests slightly off center may only need calibration. Move each stick in a full circle, release it and wait two seconds. Repeat from different directions and check whether it keeps moving on its own.</p>
+  <p>The controls below are available starting in version 1.3.0. On version 1.2.3 or earlier, try the game's dead zone controls or skip to the console check below.</p>
+  <ol>
+    <li>Open <strong>Sticks</strong>. <strong>Offset</strong> measures distance from the saved center. <strong>Output</strong> shows how much movement remains after filtering.</li>
+    <li>With both sticks released for two seconds, click <strong>Center sticks</strong>. Repeat the test. A small offset is fine if Output returns to zero.</li>
+    <li>If movement still gets through, raise only the affected dead zone by one or two percentage points at a time. Stop at the smallest value that keeps Output at zero. Try slow aiming and full turns in a game. Too large a dead zone makes small movements harder.</li>
+    <li><strong>Reset sticks</strong> clears both center corrections and restores 10% dead zones. Settings are separate for each model and connection type. Two pads of the same model on the same connection share settings.</li>
+  </ol>
+  <h3>When should I consider repair?</h3>
+  <p>If Output stays at zero but a game moves, check whether the game also reads the physical pad or another input device. If the stick jumps, cannot reach the edge or drifts on the console too, try the console's stick calibration. See <a href="https://www.nintendo.com/en-gb/Support/Nintendo-Switch/Control-Sticks-Are-Not-Responding-Correctly-on-Nintendo-Switch-Pro-Controller-1516619.html">Nintendo's original Pro Controller troubleshooting steps</a>. If calibration fails, check service options before opening the controller. Software compensation cannot repair a worn sensor.</p>
+  <h3>Is the camera moving only with motion controls?</h3>
+  <p>Disable <strong>Gyro (DSU)</strong> briefly to isolate the cause. On Switch 2 Pro, enable it again, leave the pad still for two seconds and choose <strong>Calibrate gyro</strong> under <strong>Motion &amp; rumble</strong>. If turning the pad left and right tilts the view in Cemu, try <strong>Swap yaw and roll</strong>. Use <strong>Reset gyro</strong> to restore the original axes, zero bias and 100% sensitivity.</p>
 </section>
 
 <section id="troubleshooting">

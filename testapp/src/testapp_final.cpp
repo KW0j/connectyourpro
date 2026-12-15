@@ -25,6 +25,7 @@ extern "C" {
 #include <shellapi.h>
 #include <commdlg.h>
 #include <appmodel.h>
+#include <roapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 
@@ -60,6 +61,8 @@ extern "C" {
 #include "JoyConDecoder.h"
 #include "DsuServer.h"
 #include "ButtonMapping.h"
+#include "PadPreview.h"
+#include "UpdateCheck.h"
 #include "ControllerShortcuts.h"
 #include "RawPadReader.h"
 #include "resource.h"
@@ -76,7 +79,7 @@ constexpr USHORT PROCON1_PID   = 0x2009;   // Switch 1 Pro Controller (USB)
 
 // ─── App state ───────────────────────────────────────────────────────────────
 
-enum class AppScreen       { Setup, Connecting, Running };
+enum class AppScreen       { Setup, Connecting, Running, Disconnecting };
 enum class ControllerModel { ProCon2, ProCon1 };
 enum class ConnectionMode  { Usb, Bluetooth };
 enum class EmulationTarget { Xbox360, DualShock4 };
@@ -103,6 +106,7 @@ static std::atomic<bool> g_emulationOn   {true};
 static std::thread       g_readThread;
 static std::string       g_connectError;
 static std::thread g_connectThread;
+static std::thread g_disconnectThread;
 static std::atomic<bool> g_cancelConnect{false};
 static std::atomic<bool> g_transportLost{false};
 static std::mutex g_statusMutex;
@@ -145,20 +149,22 @@ static bool IsWindows11OrNewer() {
 static ImFont* g_fontBig = nullptr;
 
 // ─── Button remapping ────────────────────────────────────────────────────────
-// Logical buttons remappable on both output pads. D-pad, sticks and triggers
-// pass through unchanged.
-
+// Trigger destinations are shared by both virtual controller types.
 static const char* LOGICAL_NAMES[LB_COUNT] =
-    { "A", "B", "X", "Y", "L (LB)", "R (RB)", "Minus (Back)", "Plus (Start)", "L-Stick click", "R-Stick click" };
+    { "A", "B", "X", "Y", "L (LB)", "R (RB)", "Minus (Back)", "Plus (Start)", "L-Stick click", "R-Stick click", "ZL (LT)", "ZR (RT)" };
 static const char* SHORT_NAMES[LB_COUNT] =
-    { "A", "B", "X", "Y", "L", "R", "-", "+", "L3", "R3" };
+    { "A", "B", "X", "Y", "L", "R", "-", "+", "L3", "R3", "ZL", "ZR" };
 
-static int g_remap[LB_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
-constexpr int CaptureSlot = LB_COUNT, ChatSlot = LB_COUNT + 1;
-static std::array<std::filesystem::path, LB_COUNT + 2> g_programs;
+static int g_remap[LB_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, LB_ZL, LB_ZR};
+static int g_paddles[2]{-1,-1};
+static KeyChord g_paddleKeys[2]{};
+static std::atomic<unsigned> g_rear{};
+static std::array<std::filesystem::path, 16> g_programs;
 static std::vector<std::filesystem::path> g_pendingPrograms;
 static std::string g_launchError;
-static bool g_dismissHome = false;
+static HomePress g_home;
+static std::atomic<ULONGLONG> g_overlaySeen{}, g_closeOverlay{};
+static std::atomic<bool> g_overlayBusy{};
 
 static bool ProgramPathAllowed(const std::filesystem::path& path) {
     if (!path.is_absolute()) return false;
@@ -199,28 +205,64 @@ static bool GameBarHasFocus() {
     catch (const winrt::hresult_error&) { return false; }
 }
 
-static void RemapReset()      { for (int i = 0; i < LB_COUNT; i++) g_remap[i] = i; }
-static void RemapNintendoAB() { RemapReset(); g_remap[LB_A] = LB_B; g_remap[LB_B] = LB_A; g_remap[LB_X] = LB_Y; g_remap[LB_Y] = LB_X; }
-static bool RemapIsDefault()  { for (int i = 0; i < LB_COUNT; i++) if (g_remap[i] != i) return false; return true; }
+// Windows can block during Game Bar activation. Never query WinRT, inspect
+// other processes or inject Escape under the input lock. At most one probe
+// can be outstanding, and neither the UI nor disconnect waits for it.
+static void CALLBACK ProbeOverlay(PTP_CALLBACK_INSTANCE, void*) noexcept {
+    const auto started=GetTickCount64();
+    const auto request=g_closeOverlay.exchange(0);
+    const HRESULT hr=RoInitialize(RO_INIT_MULTITHREADED);
+    const auto foreground=GetForegroundWindow();
+    const bool active=GameBarHasFocus() && foreground==GetForegroundWindow();
+    const auto now=GetTickCount64();
+    if (active && request && now-request<250 && g_running && g_emulationOn) {
+        INPUT esc[2]{};
+        for (auto& event : esc) { event.type=INPUT_KEYBOARD; event.ki.wVk=VK_ESCAPE; }
+        esc[1].ki.dwFlags=KEYEVENTF_KEYUP;
+        SendInput(2,esc,sizeof(INPUT));
+        g_overlaySeen=0;
+    } else {
+        g_overlaySeen=active && now-started<150 ? started : 0;
+    }
+    if (SUCCEEDED(hr)) RoUninitialize();
+    g_overlayBusy=false;
+}
 
-static USHORT MappedButtons(USHORT buttons, const USHORT* masks) {
-    for (int i = 0; i < LB_COUNT; ++i) if (!g_programs[i].empty()) buttons &= ~masks[i];
-    return RemapIsDefault() ? buttons : ApplyRemapMasks(buttons, masks, g_remap);
+static void RefreshOverlay() {
+    static ULONGLONG next=0;
+    if (g_screen!=AppScreen::Running || !g_emulationOn || g_target!=EmulationTarget::Xbox360) {
+        g_overlaySeen=0;
+        g_closeOverlay=0;
+        return;
+    }
+    const auto now=GetTickCount64();
+    if ((now<next && !g_closeOverlay) || g_overlayBusy.exchange(true)) return;
+    next=now+150;
+    if (!TrySubmitThreadpoolCallback(ProbeOverlay,nullptr,nullptr)) g_overlayBusy=false;
+}
+
+static void RemapReset()      { for (int i = 0; i < LB_COUNT; i++) g_remap[i] = i; }
+static void RemapNintendoAB() { g_remap[LB_A] = LB_B; g_remap[LB_B] = LB_A; g_remap[LB_X] = LB_Y; g_remap[LB_Y] = LB_X; }
+static void ApplyMapping(auto& report) {
+    unsigned muted=0;
+    for (int i=0; i<LB_COUNT; ++i)
+        if (!g_programs[ProgramSlot(i)].empty()) muted |= 1u<<i;
+    RouteButtons(report,g_remap,muted,g_rear.load(),g_paddles);
 }
 static void ApplyRemapX(XUSB_REPORT& r) {
-    if (g_dismissHome) r.wButtons &= ~XUSB_GAMEPAD_GUIDE;
-    r.wButtons = MappedButtons(r.wButtons, XUSB_MASKS);
+    if (g_home.consumed) r.wButtons &= ~XUSB_GAMEPAD_GUIDE;
+    ApplyMapping(r);
 }
-static void ApplyRemapDS4(DS4_REPORT_EX& r) { r.Report.wButtons = MappedButtons(r.Report.wButtons, DS4_MASKS); }
+static void ApplyRemapDS4(DS4_REPORT_EX& r) { ApplyMapping(r.Report); }
 
 // ─── Live input state (drives the mockup highlight/test view) ────────────────
 // Captured from every decoded report BEFORE remapping, so the schematic shows
 // the physical button being pressed.
 
-constexpr uint32_t LIVE_DPAD_UP    = 1u << 10;
-constexpr uint32_t LIVE_DPAD_DOWN  = 1u << 11;
-constexpr uint32_t LIVE_DPAD_LEFT  = 1u << 12;
-constexpr uint32_t LIVE_DPAD_RIGHT = 1u << 13;
+constexpr uint32_t LIVE_DPAD_UP    = 1u << 16;
+constexpr uint32_t LIVE_DPAD_DOWN  = 1u << 17;
+constexpr uint32_t LIVE_DPAD_LEFT  = 1u << 18;
+constexpr uint32_t LIVE_DPAD_RIGHT = 1u << 19;
 
 struct LiveInput {
     std::atomic<uint32_t> buttons{0};
@@ -231,39 +273,71 @@ static LiveInput g_live;
 static std::atomic<uint8_t> g_systemButtons{0};
 static KeyChord g_captureShortcut = DefaultCapture, g_chatShortcut{};
 static PressedKeys g_chatKeys, g_captureKeys;
-static uint8_t g_previousSystem = CaptureButton | ChatButton;
+constexpr uint8_t actionBits=CaptureButton | ChatButton | 8 | 16;
+static uint8_t g_previousSystem = actionBits;
+static uint8_t g_held=0;
 
 // Called under g_padMutex, before target-specific remapping.
 static void UpdateSystemButtons(uint8_t buttons, bool enabled) {
+    buttons = (buttons & 7) | (g_rear.load()<<3);
     g_systemButtons = buttons;
     const auto rising = buttons & ~g_previousSystem;
     g_previousSystem = buttons;
-    if (!enabled || !(buttons & HomeButton)) g_dismissHome = false;
-    if (enabled && (rising & HomeButton) && g_target == EmulationTarget::Xbox360 && GameBarHasFocus()) {
-        // Dismiss this overlay once and consume Guide until its physical release.
-        INPUT esc[2]{};
-        for (auto& event : esc) { event.type = INPUT_KEYBOARD; event.ki.wVk = VK_ESCAPE; }
-        esc[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        g_dismissHome = SendInput(2, esc, sizeof(INPUT)) == 2;
-    }
+    if (!enabled) g_closeOverlay=0;
+    if (g_home.update(enabled && g_target==EmulationTarget::Xbox360, buttons & HomeButton,
+                      rising & HomeButton, g_overlaySeen.load(), GetTickCount64()))
+        g_closeOverlay=GetTickCount64();
     g_captureKeys.release();
-    if (!enabled || !(buttons & ChatButton)) g_chatKeys.release();
+    g_held &= enabled ? buttons : 0;
+    constexpr int bits[]{ChatButton,16,8};
+    for (int i=0; i<3; ++i)
+        if (enabled && (rising & bits[i]) && !QueueProgram(ChatSlot+i)) g_held |= bits[i];
+    g_chatKeys.sync({(g_held & ChatButton) ? g_chatShortcut : KeyChord{},
+                     (g_held & 16) ? g_paddleKeys[0] : KeyChord{},
+                     (g_held & 8) ? g_paddleKeys[1] : KeyChord{}});
     if (!enabled) return;
     if ((rising & CaptureButton) && !QueueProgram(CaptureSlot)) {
         g_captureKeys.press(g_captureShortcut, g_chatKeys);
         g_captureKeys.release();
     }
-    if ((rising & ChatButton) && !QueueProgram(ChatSlot)) g_chatKeys.press(g_chatShortcut, g_captureKeys);
+
 }
 
 static void PublishLiveButtons(uint32_t buttons) {
     const auto rising = buttons & ~g_live.buttons.exchange(buttons);
     if (!g_emulationOn) return;
     for (int i = 0; i < LB_COUNT; ++i)
-        if (rising & (1u << i)) QueueProgram(i);
+        if (rising & (1u << i)) QueueProgram(ProgramSlot(i));
+}
+
+// Protected by g_padMutex while connected. Profiles follow model and transport.
+static InputTuning g_profiles[4];
+static InputTuning& Tuning() { return g_profiles[int(g_model)*2+int(g_connMode)]; }
+static StickMonitor g_sticks;
+static GyroMonitor g_gyro;
+static MotionView g_view;
+static const Sticks& MonitorInput(const std::vector<uint8_t>& b, bool nativeUsb, bool classic) {
+    g_rear = classic ? 0 : RearButtons(b.data(), b.size(), nativeUsb);
+    const auto raw = ReadSticks(b.data() + (nativeUsb || classic ? 6 : 10), classic);
+    g_sticks.update(raw,Tuning(),classic ? 1.35f : 1.4f,GetTickCount64());
+    return g_sticks.output;
+}
+
+static void StreamMotion(const DS4_REPORT_EX& report, DsuMotionSample sample, bool wired) {
+    const auto now=GetTickCount64();
+    g_gyro.update(sample,now);
+    Tuning().adjust(sample);
+    const auto us=std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    g_view.update(sample,Tuning().swapAxes,us);
+    g_dsuServer.UpdateController(0,report,true,&sample,wired);
+    g_lastMotionTick=now;
 }
 
 static void ClearLive() {
+    g_rear=0;
+    g_sticks={};
+    g_gyro={}; g_view={};
     g_live.buttons = 0;
     g_live.lx = g_live.ly = g_live.rx = g_live.ry = 0;
     g_live.lt = g_live.rt = 0;
@@ -277,6 +351,8 @@ static void UpdateLiveX(const XUSB_REPORT& r) {
     if (r.wButtons & XUSB_GAMEPAD_DPAD_DOWN)  b |= LIVE_DPAD_DOWN;
     if (r.wButtons & XUSB_GAMEPAD_DPAD_LEFT)  b |= LIVE_DPAD_LEFT;
     if (r.wButtons & XUSB_GAMEPAD_DPAD_RIGHT) b |= LIVE_DPAD_RIGHT;
+    if (r.bLeftTrigger) b |= 1u<<LB_ZL;
+    if (r.bRightTrigger) b |= 1u<<LB_ZR;
     PublishLiveButtons(b);
     g_live.lx = r.sThumbLX; g_live.ly = r.sThumbLY;
     g_live.rx = r.sThumbRX; g_live.ry = r.sThumbRY;
@@ -298,6 +374,8 @@ static void UpdateLiveDS4(const DS4_REPORT_EX& r) {
         case DS4_BUTTON_DPAD_NORTHWEST: b |= LIVE_DPAD_UP | LIVE_DPAD_LEFT; break;
         default: break;
     }
+    if (r.Report.bTriggerL) b |= 1u<<LB_ZL;
+    if (r.Report.bTriggerR) b |= 1u<<LB_ZR;
     PublishLiveButtons(b);
     g_live.lx = ((int)r.Report.bThumbLX - 128) * 257;
     g_live.ly = (128 - (int)r.Report.bThumbLY) * 257;
@@ -349,8 +427,15 @@ static void SaveSettings() {
     f << "target=" << (int)g_target   << "\n";
     f << "dsu="    << (g_dsuEnabled ? 1 : 0) << "\n";
     f << "rumble=" << (g_rumbleEnabled ? 1 : 0) << "\n";
+    for (int i=0; i<4; ++i) {
+        f << "tuning." << i << '=';
+        g_profiles[i].write(f);
+        f << '\n';
+    }
     f << "remap=";
     for (int i = 0; i < LB_COUNT; i++) f << g_remap[i] << (i + 1 < LB_COUNT ? "," : "\n");
+    for (int i=0; i<2; ++i)
+        f << "rear." << i << '=' << g_paddles[i] << ' ' << g_paddleKeys[i].key << ' ' << g_paddleKeys[i].mods << '\n';
     f << "captureShortcut=" << (g_captureShortcut.mods * 256 + g_captureShortcut.key) << "\n";
     f << "chatShortcut=" << (g_chatShortcut.mods * 256 + g_chatShortcut.key) << "\n";
     for (size_t i = 0; i < g_programs.size(); ++i)
@@ -375,6 +460,20 @@ static void LoadSettings() {
             else if (k == "target") g_target     = (EmulationTarget)std::clamp(std::stoi(v), 0, 1);
             else if (k == "dsu")    g_dsuEnabled = (v == "1");
             else if (k == "rumble") g_rumbleEnabled = (v == "1");
+            else if (k.starts_with("tuning.")) {
+                auto i = std::stoul(k.substr(7));
+                std::istringstream input(v);
+                if (i<4) g_profiles[i].read(input);
+            }
+            else if (k=="rear.0" || k=="rear.1") {
+                int i=k.back()-'0',target,key,mods;
+                std::istringstream input(v);
+                if (input>>target>>key>>mods && target>=-1 && target<LB_COUNT &&
+                    (key==0 || (key>=VK_BACK && key<255)) && mods>=0 && mods<=15) {
+                    g_paddles[i]=target;
+                    if (target<0) g_paddleKeys[i]={key,mods};
+                }
+            }
             else if (k == "captureShortcut" || k == "chatShortcut") {
                 const int id = std::stoi(v);
                 if (id == 0 || (id >= 0 && id <= 0xfff && (id & 255) >= VK_BACK && (id & 255) < 255))
@@ -1266,20 +1365,7 @@ static void RumbleLoop() {
 //   [4]: 0x01 Minus 0x02 Plus 0x04 RStick 0x08 LStick 0x10 Home 0x20 Capture
 //   [5]: 0x01 Down 0x02 Up 0x04 Right 0x08 Left 0x40 L 0x80 ZL
 
-static void DecodeS1Stick(const uint8_t* d, int16_t& outX, int16_t& outY) {
-    int x = d[0] | ((d[1] & 0x0F) << 8);
-    int y = (d[1] >> 4) | (d[2] << 4);
-    auto conv = [](int v) -> int16_t {
-        float f = (v - 2048) / 2048.0f;
-        if (std::abs(f) < 0.08f) return 0;             // deadzone (no per-pad calibration)
-        f = std::clamp(f * 1.35f, -1.0f, 1.0f);        // reach the edges of the octagonal gate
-        return (int16_t)(f * 32767.0f);
-    };
-    outX = conv(x);
-    outY = conv(y);
-}
-
-static XUSB_REPORT DecodeProCon1Xbox(const std::vector<uint8_t>& b) {
+static XUSB_REPORT DecodeProCon1Xbox(const std::vector<uint8_t>& b, const Sticks& sticks) {
     XUSB_REPORT r{};
     XUSB_REPORT_INIT(&r);
     if (b.size() < 12) return r;
@@ -1303,15 +1389,11 @@ static XUSB_REPORT DecodeProCon1Xbox(const std::vector<uint8_t>& b) {
     if (b5 & 0x40) r.wButtons |= XUSB_GAMEPAD_LEFT_SHOULDER;
     if (b5 & 0x80) r.bLeftTrigger = 255;
 
-    int16_t lx, ly, rx, ry;
-    DecodeS1Stick(&b[6], lx, ly);
-    DecodeS1Stick(&b[9], rx, ry);
-    r.sThumbLX = lx; r.sThumbLY = ly;   // Switch raw Y: up = positive → matches XUSB
-    r.sThumbRX = rx; r.sThumbRY = ry;
+    SetSticks(r,sticks);
     return r;
 }
 
-static DS4_REPORT_EX DecodeProCon1DS4(const std::vector<uint8_t>& b) {
+static DS4_REPORT_EX DecodeProCon1DS4(const std::vector<uint8_t>& b, const Sticks& sticks) {
     DS4_REPORT_EX r{};
     DS4_REPORT_INIT(reinterpret_cast<PDS4_REPORT>(&r.Report));
     if (b.size() < 12) return r;
@@ -1344,14 +1426,7 @@ static DS4_REPORT_EX DecodeProCon1DS4(const std::vector<uint8_t>& b) {
     else if (right)         dpad = DS4_BUTTON_DPAD_EAST;
     DS4_SET_DPAD(reinterpret_cast<PDS4_REPORT>(&r.Report), (DS4_DPAD_DIRECTIONS)dpad);
 
-    int16_t lx, ly, rx, ry;
-    DecodeS1Stick(&b[6], lx, ly);
-    DecodeS1Stick(&b[9], rx, ry);
-    // DS4 axes: 0..255, center 128, Y grows downward → invert
-    r.Report.bThumbLX = (uint8_t)(lx / 258 + 128);
-    r.Report.bThumbLY = (uint8_t)(128 - ly / 258);
-    r.Report.bThumbRX = (uint8_t)(rx / 258 + 128);
-    r.Report.bThumbRY = (uint8_t)(128 - ry / 258);
+    SetSticks(r,sticks);
     return r;
 }
 
@@ -1464,11 +1539,11 @@ static void ReadLoop(HANDLE hDev, PVIGEM_CLIENT vigem) {
         const bool emuOn = g_emulationOn.load();
         const auto pad = g_pad;
         if (!pad) continue;
-        if (bytesRead < 12) continue;
+        if (bytesRead < (isProCon1 || reportId == 0x09 ? 12u : 16u)) continue;
+        const auto& sticks = MonitorInput(report,reportId == 0x09,isProCon1);
         if (!isProCon1 && reportId == 0x09 && g_dsuServer.IsRunning()) {
             if (auto sample = usbMotion.Decode(report)) {
-                g_dsuServer.UpdateController(0, GenerateSwitch2ProReport(report), true, &*sample);
-                g_lastMotionTick = GetTickCount64();
+                StreamMotion(GenerateSwitch2ProReport(report, MotionProfile::Raw, &sticks), *sample, true);
             }
         } else {
             usbMotion = {};
@@ -1479,10 +1554,10 @@ static void ReadLoop(HANDLE hDev, PVIGEM_CLIENT vigem) {
             DS4_REPORT_EX dr;
             if (reportId == 0x30 || reportId == 0x31) {
                 report.resize(0x40, 0);
-                dr = isProCon1 ? DecodeProCon1DS4(report)
-                               : GenerateProControllerReport(report);
+                dr = isProCon1 ? DecodeProCon1DS4(report, sticks)
+                               : GenerateProControllerReport(report, MotionProfile::Raw, &sticks);
             } else {
-                dr = GenerateSwitch2ProReport(report);
+                dr = GenerateSwitch2ProReport(report, MotionProfile::Raw, &sticks);
             }
             UpdateLiveDS4(dr);
             if (!emuOn) {
@@ -1496,10 +1571,10 @@ static void ReadLoop(HANDLE hDev, PVIGEM_CLIENT vigem) {
             XUSB_REPORT xr;
             if (reportId == 0x30 || reportId == 0x31) {
                 report.resize(0x40, 0);
-                xr = isProCon1 ? DecodeProCon1Xbox(report)
-                               : GenerateProControllerXboxReport(report);
+                xr = isProCon1 ? DecodeProCon1Xbox(report, sticks)
+                               : GenerateProControllerXboxReport(report, &sticks);
             } else {
-                xr = GenerateSwitch2ProXboxReport(report);
+                xr = GenerateSwitch2ProXboxReport(report, &sticks);
             }
             UpdateLiveX(xr);
             if (!emuOn) {
@@ -1611,6 +1686,7 @@ static bool StartMotionServer() {
 }
 
 static void DoConnect() {
+    if (g_disconnectThread.joinable()) g_disconnectThread.join();
     if (g_connectThread.joinable()) g_connectThread.join();
     g_cancelConnect = false;
     g_transportLost = false;
@@ -1679,15 +1755,16 @@ static void DoConnect() {
                         std::lock_guard<std::mutex> padLk(g_padMutex);
                         if (!g_running || generation != g_bleGeneration) return;
 
+                        const auto& sticks = MonitorInput(buf,false,false);
                         if (g_dsuServer.IsRunning()) {
-                            g_dsuServer.UpdateController(0, GenerateProControllerReport(buf, MotionProfile::SwitchEmu));
-                            g_lastMotionTick = GetTickCount64();
+                            const auto dsu = GenerateProControllerReport(buf, MotionProfile::SwitchEmu, &sticks);
+                            StreamMotion(dsu, DsuServer::BluetoothMotion(dsu), false);
                         }
                         const bool emuOn = g_emulationOn.load();
                         if (!g_pad) return;
                         UpdateSystemButtons(DecodeSystemButtons(buf.data(), buf.size(), false, true), emuOn);
                         if (g_target == EmulationTarget::DualShock4) {
-                            DS4_REPORT_EX dr = GenerateProControllerReport(buf);
+                            DS4_REPORT_EX dr = GenerateProControllerReport(buf, MotionProfile::Raw, &sticks);
                             UpdateLiveDS4(dr);
                             if (!emuOn) {
                                 if (!g_bleNeutralSent.exchange(true)) SendNeutral(g_vigem, g_pad);
@@ -1697,7 +1774,7 @@ static void DoConnect() {
                             ApplyRemapDS4(dr);
                             vigem_target_ds4_update_ex(g_vigem, g_pad, dr);
                         } else {
-                            XUSB_REPORT xr = GenerateProControllerXboxReport(buf);
+                            XUSB_REPORT xr = GenerateProControllerXboxReport(buf, &sticks);
                             UpdateLiveX(xr);
                             if (!emuOn) {
                                 if (!g_bleNeutralSent.exchange(true)) SendNeutral(g_vigem, g_pad);
@@ -1884,16 +1961,21 @@ static void DoDisconnect() {
     g_cancelConnect = true;
     if (g_connectThread.joinable()) g_connectThread.join();
     g_running.store(false, std::memory_order_release);
+    AppLog("[DISCONNECT] Stopping vibration");
+    if (g_hidDevice != INVALID_HANDLE_VALUE) CancelIoEx(g_hidDevice, nullptr);
+    // Unblock a synchronous WinUSB rumble write before joining its thread.
+    if (g_rumbleThread.joinable()) CancelSynchronousIo(g_rumbleThread.native_handle());
+    if (g_inputSource == InputSource::RawHid && g_rawDev && g_rawPipeOut)
+        WinUsb_AbortPipe(g_rawDev, g_rawPipeOut);
     if (g_rumbleThread.joinable()) g_rumbleThread.join();   // before transports close
     g_rumbleTest = false;
+    AppLog("[DISCONNECT] Stopping controller input");
     if (g_inputSource == InputSource::Ble)
         BleDisconnect();
     if (g_inputSource == InputSource::Bulk && g_usbIface)
         WinUsb_AbortPipe(g_usbIface, g_pipeIn);
     if (g_inputSource == InputSource::RawHid && g_rawDev)
         WinUsb_AbortPipe(g_rawDev, g_rawPipeIn);
-    if (g_hidDevice != INVALID_HANDLE_VALUE)
-        CancelIoEx(g_hidDevice, nullptr);
     if (g_readThread.joinable()) g_readThread.join();
 
     CloseVendorInterface();
@@ -1902,10 +1984,12 @@ static void DoDisconnect() {
         CloseHandle(g_hidDevice);
         g_hidDevice = INVALID_HANDLE_VALUE;
     }
+    AppLog("[DISCONNECT] Removing virtual pad");
     {
         std::lock_guard<std::mutex> lk(g_padMutex);
+        g_pendingPrograms.clear();
         UpdateSystemButtons(0, false);
-        g_previousSystem = CaptureButton | ChatButton;
+        g_previousSystem = actionBits;
         if (g_pad && g_vigem) {
             SendNeutral(g_vigem, g_pad);
             UnregisterRumble(g_pad);
@@ -1914,6 +1998,7 @@ static void DoDisconnect() {
             g_pad = nullptr;
         }
     }
+    AppLog("[DISCONNECT] Stopping motion streaming");
     g_dsuServer.Stop();
     g_inputSource  = InputSource::None;
     g_hidExclusive = false;
@@ -1921,7 +2006,17 @@ static void DoDisconnect() {
     ClearLive();
     SaveSettings();
     AppLog("[CONNECT] Disconnected");
-    g_screen = AppScreen::Setup;
+}
+
+static void BeginDisconnect() {
+    if (g_disconnectThread.joinable()) g_disconnectThread.join();
+    g_screen=AppScreen::Disconnecting;
+    g_disconnectThread=std::thread([] {
+        const HRESULT hr=RoInitialize(RO_INIT_MULTITHREADED);
+        DoDisconnect();
+        if (SUCCEEDED(hr)) RoUninitialize();
+        g_screen=AppScreen::Setup;
+    });
 }
 
 // ─── D3D11 ───────────────────────────────────────────────────────────────────
@@ -1963,6 +2058,7 @@ static void CleanupDX11() {
 constexpr UINT TrayMessage = WM_APP + 1;
 static const UINT g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 static bool g_inTray = false;
+static bool g_exitAfterDisconnect = false;
 
 static NOTIFYICONDATAW TrayIcon(HWND window) {
     NOTIFYICONDATAW icon{};
@@ -2060,6 +2156,13 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case WM_SYSCOMMAND:
             if ((wParam & 0xfff0) == SC_KEYMENU) return 0;
             break;
+        case WM_CLOSE:
+            if (g_screen==AppScreen::Running || g_screen==AppScreen::Disconnecting) {
+                g_exitAfterDisconnect=true;
+                if (g_screen==AppScreen::Running) BeginDisconnect();
+                return 0;
+            }
+            break;
         case WM_DESTROY:
             RemoveTrayIcon(hWnd);
             PostQuitMessage(0); return 0;
@@ -2117,6 +2220,17 @@ static void Header(const char* title) {
     ImGui::SameLine(0, 0);
     ImGui::TextColored(ACCENT, "pro");
     ImGui::PopFont();
+    if (const unsigned v=updates::available.load()) {
+        ImGui::TextColored(GREEN,"Update %u.%u.%u available",v/1000000,v/1000%1000,v%1000);
+        constexpr auto link="Download at connectyour.pro";
+        const float space=ImGui::GetStyle().ItemSpacing.x;
+        if (ImGui::GetItemRectSize().x+ImGui::CalcTextSize(link).x+space+40<g_colW)
+            ImGui::SameLine();
+        ImGui::TextLinkOpenURL(link,"https://connectyour.pro/");
+        ImGui::SameLine(g_colW-30);
+        if (ImGui::SmallButton("x##dismissUpdate")) updates::available=0;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Dismiss until next launch");
+    }
     ImGui::Spacing();
 }
 static bool Card(const char* id, const char* title, const char* subtitle,
@@ -2371,13 +2485,28 @@ static void EditKeyChord(KeyChord& draft) {
     draft.mods = draft.key ? mods : 0;
 }
 
-static void ShortcutEditor(bool chat, KeyChord& draft, std::filesystem::path& program, bool& launch) {
-    ImGui::TextUnformatted(chat ? "C button" : "Screenshot");
+static void ShortcutEditor(int slot, KeyChord& draft, std::filesystem::path& program, int& mode, int& target) {
+    const bool rear=slot>=GLSlot;
+    const bool chat=slot==ChatSlot;
+    ImGui::TextUnformatted(rear ? (slot==GLSlot ? "GL" : "GR") : chat ? "C button" : "Screenshot");
     ImGui::Separator();
-    if (ImGui::RadioButton("Keyboard", !launch)) launch = false;
+    if (rear) {
+        if (ImGui::RadioButton("Controller",mode==2)) mode=2;
+        ImGui::SameLine();
+    }
+    if (ImGui::RadioButton("Keyboard",mode==0)) mode=0;
     ImGui::SameLine();
-    if (ImGui::RadioButton("Launch program", launch)) launch = true;
-    if (launch) {
+    if (ImGui::RadioButton("Launch program",mode==1)) mode=1;
+    const bool launch=mode==1;
+    if (mode==2) {
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::BeginCombo("##target",target<0 ? "Unassigned" : LOGICAL_NAMES[target])) {
+            if (ImGui::Selectable("Unassigned",target<0)) target=-1;
+            for (int i=0;i<LB_COUNT;++i)
+                if (ImGui::Selectable(LOGICAL_NAMES[i],target==i)) target=i;
+            ImGui::EndCombo();
+        }
+    } else if (launch) {
         if (!program.empty()) {
             ImGui::TextUnformatted(ProgramName(program).c_str());
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", winrt::to_string(program.wstring()).c_str());
@@ -2390,16 +2519,20 @@ static void ShortcutEditor(bool chat, KeyChord& draft, std::filesystem::path& pr
     ImGui::BeginDisabled(launch && program.empty());
     if (ImGui::Button("Save")) {
         std::lock_guard lock(g_padMutex);
-        if (chat) g_chatKeys.release();
-        (chat ? g_chatShortcut : g_captureShortcut) = draft;
-        g_programs[chat ? ChatSlot : CaptureSlot] = launch ? program : std::filesystem::path{};
+        g_held=0;
+        g_chatKeys.release();
+        if (rear) {
+            g_paddles[slot-GLSlot]=mode==2 ? target : -1;
+            g_paddleKeys[slot-GLSlot]=mode==0 ? draft : KeyChord{};
+        } else (chat ? g_chatShortcut : g_captureShortcut) = draft;
+        g_programs[slot] = launch ? program : std::filesystem::path{};
         g_launchError.clear();
         SaveSettings();
         ImGui::CloseCurrentPopup();
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
-    if (ImGui::Button("Default")) { draft = chat ? KeyChord{} : DefaultCapture; launch = false; program.clear(); }
+    if (ImGui::Button("Default")) { draft = slot==CaptureSlot ? DefaultCapture : KeyChord{}; target=-1; mode=rear ? 2 : 0; program.clear(); }
     ImGui::SameLine();
     if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
 }
@@ -2528,10 +2661,10 @@ static void DrawPadMockup() {
     arrow(LIVE_DPAD_LEFT,-1,0);
     arrow(LIVE_DPAD_RIGHT,1,0);
 
-    static bool editingChat = false;
+    static int editingSlot=CaptureSlot, draftTarget=-1;
     static KeyChord draft{};
     static std::filesystem::path draftProgram;
-    static bool launchProgram = false;
+    static int editMode=0;
     const uint8_t system = g_systemButtons.load();
     const ImU32 key = IM_COL32(43,47,56,255), etch = IM_COL32(135,143,157,220);
     auto shortcutButton = [&](bool chat, float x, float y) {
@@ -2539,10 +2672,10 @@ static void DrawPadMockup() {
         const auto& program = g_programs[chat ? ChatSlot : CaptureSlot];
         ImGui::SetCursorScreenPos(P(x-13,y-13));
         if (ImGui::InvisibleButton(chat ? "##chat" : "##capture", {26*sx,26*sx}, ImGuiButtonFlags_EnableNav)) {
-            editingChat = chat;
+            editingSlot = chat ? ChatSlot : CaptureSlot;
             draft = chord;
             draftProgram = program;
-            launchProgram = !program.empty();
+            editMode = program.empty() ? 0 : 1;
             ImGui::OpenPopup("##shortcut");
         }
         const bool hovered = ImGui::IsItemHovered();
@@ -2570,27 +2703,68 @@ static void DrawPadMockup() {
     dl->AddLine(P(312,106),P(317,111),homeInk,sx);
     dl->AddRect(P(309,111),P(315,115),homeInk,0.f,sx);
     if (second) shortcutButton(true,280,202);
+    const float outer = layout.shoulderInset;
+    const float inner = outer + layout.shoulderWidth;
+    if (second) {
+        const auto rear = g_rear.load();
+        for (int i=0; i<2; ++i) {
+            const float x=i ? 476.f : 84.f;
+            const bool down=rear & (i ? 1 : 2);
+            const char* label=i ? "GR" : "GL";
+            const auto& program=g_programs[GLSlot+i];
+            const int target=g_paddles[i];
+            const bool mapped=target>=0 || !program.empty() || g_paddleKeys[i].key;
+            ImGui::SetCursorScreenPos(P(x-24,235));
+            if (ImGui::InvisibleButton(label,{48*sx,29*sx},ImGuiButtonFlags_EnableNav)) {
+                editingSlot=GLSlot+i;
+                draftTarget=target;
+                draftProgram=program;
+                draft=g_paddleKeys[i];
+                editMode=!program.empty() ? 1 : draft.key ? 0 : 2;
+                ImGui::OpenPopup("##shortcut");
+            }
+            const bool hover=ImGui::IsItemHovered();
+            if (hover) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                auto name=!program.empty() ? ProgramName(program) : target>=0 ? std::string(LOGICAL_NAMES[target]) : ShortcutName(g_paddleKeys[i]);
+                ImGui::SetTooltip("%s  /  %s",label,name.c_str());
+            }
+            dl->AddRectFilled(P(x-21,237),P(x+21,262),down ? press : IM_COL32(23,27,35,220),10*sx);
+            if (hover || mapped || ImGui::IsItemFocused())
+                dl->AddRect(P(x-21,237),P(x+21,262),mapped ? ImGui::GetColorU32(ui::ACCENT) : etch,10*sx);
+            auto size=ImGui::CalcTextSize(label);
+            auto pos=P(x,249.5f);
+            dl->AddText({pos.x-size.x/2,pos.y-size.y/2},down ? IM_COL32(20,33,30,255) : ImGui::GetColorU32(ui::TEXT_DIM),label);
+        }
+    }
     if (ImGui::BeginPopup("##shortcut")) {
-        ShortcutEditor(editingChat, draft, draftProgram, launchProgram);
+        ShortcutEditor(editingSlot,draft,draftProgram,editMode,draftTarget);
         ImGui::EndPopup();
     }
 
-    // Live ZL/ZR trigger bars (top corners)
-    auto triggerBar = [&](float x0, float x1, int val, bool alignRight) {
-        ImVec2 mn = P(x0 + 12, 8), mx = P(x1 - 12, 14);
-        dl->AddRectFilled(mn, mx, dim, 3.f);
-        float frac = std::clamp(val / 255.f, 0.f, 1.f);
-        if (frac > 0.01f) {
-            float w = (mx.x - mn.x) * frac;
-            ImVec2 fmn = alignRight ? ImVec2{mx.x - w, mn.y} : mn;
-            ImVec2 fmx = alignRight ? mx : ImVec2{mn.x + w, mx.y};
-            dl->AddRectFilled(fmn, fmx, press, 3.f);
+    auto triggerBar = [&](float x0,float x1,int lb) {
+        const bool down=liveBtns & (1u<<lb);
+        const auto& program=g_programs[ProgramSlot(lb)];
+        const bool mapped=!program.empty() || g_remap[lb]!=lb;
+        ImGui::SetCursorScreenPos(P(x0,0));
+        if (ImGui::InvisibleButton(SHORT_NAMES[lb],{(x1-x0)*sx,17*sx},ImGuiButtonFlags_EnableNav)) {
+            pendingBtn=lb;
+            ImGui::OpenPopup("##remapPopup");
         }
+        bool hover=ImGui::IsItemHovered();
+        if (hover) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("%s  /  %s",SHORT_NAMES[lb],program.empty() ? LOGICAL_NAMES[g_remap[lb]] : ProgramName(program).c_str());
+        }
+        dl->AddRectFilled(P(x0+10,1),P(x1-10,15),down ? press : hover ? etch : dim,5*sx);
+        auto font=ImGui::GetFont();
+        float fs=15*sx;
+        auto size=font->CalcTextSizeA(fs,FLT_MAX,0,SHORT_NAMES[lb]);
+        auto c=P((x0+x1)/2,8);
+        dl->AddText(font,fs,{c.x-size.x/2,c.y-size.y/2},down ? key : mapped ? ImGui::GetColorU32(ui::ACCENT) : IM_COL32_WHITE,SHORT_NAMES[lb]);
     };
-    const float outer = layout.shoulderInset;
-    const float inner = outer + layout.shoulderWidth;
-    triggerBar(outer, inner, g_live.lt.load(std::memory_order_relaxed), false);
-    triggerBar(560-inner, 560-outer, g_live.rt.load(std::memory_order_relaxed), true);
+    triggerBar(outer,inner,LB_ZL);
+    triggerBar(560-inner,560-outer,LB_ZR);
 
     // Clickable button helper (highlights green while physically pressed)
     auto padButton = [&](int lb, ImVec2 mnRel, ImVec2 mxRel, bool circle) {
@@ -2599,7 +2773,7 @@ static void DrawPadMockup() {
         std::string bid = "##pb" + std::to_string(lb);
         bool clicked = ImGui::InvisibleButton(bid.c_str(), {mx.x - mn.x, mx.y - mn.y}, ImGuiButtonFlags_EnableNav);
         bool hov = ImGui::IsItemHovered();
-        bool remapped = (g_remap[lb] != lb) || !g_programs[lb].empty();
+        bool remapped = (g_remap[lb] != lb) || !g_programs[ProgramSlot(lb)].empty();
         bool pressed  = (liveBtns & (1u << lb)) != 0;
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
@@ -2644,7 +2818,7 @@ static void DrawPadMockup() {
             else dl->AddRect(mn,mx,outline,7.f*sx,1.2f*sx);
         }
 
-        const char* out = SHORT_NAMES[g_programs[lb].empty() ? g_remap[lb] : lb];
+        const char* out = SHORT_NAMES[g_programs[ProgramSlot(lb)].empty() ? g_remap[lb] : lb];
         ImGui::PushFont(g_fontBig, (stick ? 16.f : 19.f)*sx);
         auto ts = ImGui::CalcTextSize(out);
         ImU32 ink = pressed || (second && !circle) ? well : ImGui::GetColorU32(remapped ? ui::ACCENT : ui::TEXT_MAIN);
@@ -2652,7 +2826,7 @@ static void DrawPadMockup() {
         ImGui::PopFont();
 
         if (hov) ImGui::SetTooltip("%s  outputs as  %s\nClick to change",
-                                   LOGICAL_NAMES[lb], g_programs[lb].empty() ? LOGICAL_NAMES[g_remap[lb]] : ProgramName(g_programs[lb]).c_str());
+                                   LOGICAL_NAMES[lb], g_programs[ProgramSlot(lb)].empty() ? LOGICAL_NAMES[g_remap[lb]] : ProgramName(g_programs[ProgramSlot(lb)]).c_str());
         if (clicked) { pendingBtn = lb; ImGui::OpenPopup("##remapPopup"); }
     };
 
@@ -2677,20 +2851,20 @@ static void DrawPadMockup() {
             ImGui::TextColored(ui::TEXT_DIM, "%s outputs as:", LOGICAL_NAMES[pendingBtn]);
             ImGui::Separator();
             for (int i = 0; i < LB_COUNT; i++) {
-                bool sel = g_programs[pendingBtn].empty() && (g_remap[pendingBtn] == i);
+                bool sel = g_programs[ProgramSlot(pendingBtn)].empty() && (g_remap[pendingBtn] == i);
                 if (ImGui::Selectable(LOGICAL_NAMES[i], sel)) {
                     std::lock_guard lock(g_padMutex);
                     g_remap[pendingBtn] = i;
-                    g_programs[pendingBtn].clear();
+                    g_programs[ProgramSlot(pendingBtn)].clear();
                     SaveSettings();
                 }
             }
             ImGui::Separator();
-            if (ImGui::Selectable("Launch program...", !g_programs[pendingBtn].empty())) {
+            if (ImGui::Selectable("Launch program...", !g_programs[ProgramSlot(pendingBtn)].empty())) {
                 auto path = PickProgram();
                 if (!path.empty()) {
                     std::lock_guard lock(g_padMutex);
-                    g_programs[pendingBtn] = std::move(path);
+                    g_programs[ProgramSlot(pendingBtn)] = std::move(path);
                     g_launchError.clear();
                     SaveSettings();
                 }
@@ -2782,11 +2956,12 @@ static void DrawConnectingScreen() {
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove);
 
     ui::BeginColumn("##col_conn", 730.f);
-    ui::Header("Connecting...");
+    const bool disconnecting=g_screen==AppScreen::Disconnecting;
+    ui::Header(disconnecting ? "Disconnecting..." : "Connecting...");
     ImGui::Spacing();
     bool bt = g_connMode == ConnectionMode::Bluetooth;
     ui::Section(g_model == ControllerModel::ProCon2 ? "Pro Controller 2" : "Pro Controller 1");
-    if (bt && g_model == ControllerModel::ProCon2)
+    if (!disconnecting && bt && g_model == ControllerModel::ProCon2)
         ui::Hint("Hold SYNC until the lights flash.");
     ImGui::ProgressBar(-1.f * (float)ImGui::GetTime(), {-1,5}, "");
     DrawLog(false);
@@ -2795,6 +2970,152 @@ static void DrawConnectingScreen() {
 }
 
 static void DrawEffects();
+
+constexpr int kDefaultStickDeadZone = InputTuning{}.zone[0];
+constexpr int kMaxStickDeadZone = 35;
+constexpr ImVec4 kPrecisionRangeColor{0.58f, 0.75f, 1.f, 1.f};
+
+static bool DrawDeadZoneSlider(int& value) {
+    ImGui::SetNextItemWidth(-1);
+    const bool changed = ImGui::SliderInt("##zone", &value, 0, kMaxStickDeadZone,
+                                          "Dead zone  %d%%", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::IsItemVisible()) {
+        const auto min = ImGui::GetItemRectMin();
+        const auto max = ImGui::GetItemRectMax();
+        // Match the native integer slider's grab-center range.
+        constexpr float padding = 2.f;
+        const float span = max.x - min.x - 2.f * padding;
+        const float grab = std::min(span, std::max(ImGui::GetStyle().GrabMinSize,
+                                                   span / (kMaxStickDeadZone + 1)));
+        const float start = min.x + padding + grab * .5f;
+        const float marker = start + (span - grab) * kDefaultStickDeadZone / kMaxStickDeadZone;
+        const auto color = [](float opacity) {
+            auto tint = kPrecisionRangeColor;
+            tint.w = opacity;
+            return ImGui::GetColorU32(tint);
+        };
+        auto* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled({start, max.y - 5.f}, {marker, max.y - 2.f},
+                          color(.38f), 1.5f);
+        dl->AddLine({marker, max.y - 7.f}, {marker, max.y - 1.f},
+                    color(.85f), 1.f);
+    }
+    return changed;
+}
+
+static void DrawStickSettings() {
+    StickMonitor state;
+    InputTuning t;
+    {
+        std::lock_guard lock(g_padMutex);
+        state=g_sticks;
+        t=Tuning();
+    }
+    const auto now=GetTickCount64();
+    const bool fresh=state.rest.count && now-state.rest.last<200;
+    ui::Section("Stick dead zones");
+    ui::Hint("Release both sticks for 2 seconds before centering.");
+    bool save=false, changed=false;
+    for (int i=0; i<2; ++i) {
+        ImGui::PushID(i);
+        ImGui::Spacing();
+        ImGui::TextUnformatted(i ? "Right stick" : "Left stick");
+        ImGui::SameLine();
+        const auto p=state.raw[i];
+        const float distance=std::hypot(p.x-t.center[i].x,p.y-t.center[i].y);
+        if (fresh) ImGui::TextDisabled("Offset %.1f%%     Output %.1f%%", distance*100, state.output[i].radius()*100);
+        else ImGui::TextDisabled("Waiting for input...");
+        changed |= DrawDeadZoneSlider(t.zone[i]);
+        save |= ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::PopID();
+    }
+    ImGui::Spacing();
+    ImGui::BeginDisabled(!state.ready(now));
+    static double centeredUntil=0;
+    if (ImGui::Button("Center sticks")) {
+        centeredUntil=ImGui::GetTime()+2;
+        state.recenter(t);
+        save=changed=true;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Reset sticks")) {
+        centeredUntil=0;
+        t.center={};
+        t.zone[0]=t.zone[1]=kDefaultStickDeadZone;
+        save=changed=true;
+    }
+    if (changed) {
+        std::lock_guard lock(g_padMutex);
+        Tuning()=t;
+    }
+    if (save) SaveSettings();
+    if ((state.drift(now)&1 && !t.zone[0]) || (state.drift(now)&2 && !t.zone[1]))
+        ui::Hint("At 0%, even a small resting offset reaches the game. Try centering first.");
+    else if (state.drift(now)) ui::Hint("Possible stick drift. Center the sticks or raise the affected dead zone slightly.",ui::ORANGE);
+    else if (ImGui::GetTime()<centeredUntil) ui::Hint("Center saved. Move and release both sticks to check.",ui::GREEN);
+    else if (state.ready(now)) ui::Hint("Stable and ready to center.",ui::GREEN);
+    else if (fresh) ui::Hint("Keep both sticks still and close to center.");
+
+    if (t.zone[0] < kDefaultStickDeadZone || t.zone[1] < kDefaultStickDeadZone)
+        ui::Hint("Below 10% is useful for precise aiming or testing. Start at the 10% default and check that Output stays at zero when released.", kPrecisionRangeColor);
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Dead zone FAQ")) {
+        ImGui::TextUnformatted("What does the dead zone do?");
+        ui::Hint("It ignores small movements near the stick's center. The blue segment runs from 0% to the 10% default marker.");
+        ImGui::Spacing();
+        ImGui::TextUnformatted("How do I choose a value?");
+        ui::Hint("Center the sticks, then start at 10%. Lower it for finer aim, or raise it if Output moves on its own. At 0%, even tiny resting movements can register.");
+    }
+}
+
+static void DrawGyroSettings() {
+    GyroMonitor gyro;
+    InputTuning t;
+    {
+        std::lock_guard lock(g_padMutex);
+        gyro=g_gyro;
+        t=Tuning();
+    }
+    bool changed=ImGui::Checkbox("Swap yaw and roll",&t.swapAxes);
+    bool save=changed;
+    ImGui::SameLine();
+    bool recenter=ImGui::Button("Center view");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this pose as zero in the preview only.");
+    ImGui::SetNextItemWidth(-1);
+    changed |= ImGui::SliderInt("##sensitivity",&t.sensitivity,25,200,"Gyro sensitivity  %d%%",ImGuiSliderFlags_AlwaysClamp);
+    save |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::BeginDisabled(!gyro.ready(GetTickCount64()));
+    static double calibratedUntil=0;
+    if (ImGui::Button("Calibrate gyro")) {
+        calibratedUntil=ImGui::GetTime()+2;
+        t.bias=gyro.bias();
+        recenter=true;
+        changed=save=true;
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Leave the controller still on a table for 2 seconds.");
+    ImGui::SameLine();
+    if (ImGui::Button("Reset gyro")) {
+        calibratedUntil=0;
+        recenter=true;
+        t.bias={};
+        t.swapAxes=false;
+        t.sensitivity=100;
+        changed=save=true;
+    }
+    if (ImGui::GetContentRegionAvail().x>365) ImGui::SameLine();
+    ImGui::TextDisabled("%s", ImGui::GetTime()<calibratedUntil ? "Calibrated" :
+        gyro.ready(GetTickCount64()) ? "Ready" : "Keep still for 2 s");
+    if (changed || recenter) {
+        std::lock_guard lock(g_padMutex);
+        if (changed) Tuning()=t;
+        if (recenter) g_view={};
+    }
+    if (save) SaveSettings();
+}
 
 static void DrawRunningScreen() {
     ImGuiIO& io = ImGui::GetIO();
@@ -2836,13 +3157,20 @@ static void DrawRunningScreen() {
     if (disconnect) {
         ui::EndColumn();
         ImGui::End();
-        DoDisconnect();
+        BeginDisconnect();
         return;
     }
     bool showEffects = false;
     if (ImGui::BeginTabBar("##dashboard")) {
         if (ImGui::BeginTabItem("Button map")) {
             ImGui::Spacing();
+            int drift;
+            {
+                std::lock_guard lock(g_padMutex);
+                drift=g_sticks.drift(GetTickCount64());
+                if (!Tuning().zone[0]) drift &= ~1;
+                if (!Tuning().zone[1]) drift &= ~2;
+            }
             DrawPadMockup();
             const float presetsWidth = ImGui::CalcTextSize("Reset mapping").x + ImGui::CalcTextSize("Swap A/B and X/Y").x
                                      + 4.f * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemSpacing.x;
@@ -2850,7 +3178,9 @@ static void DrawRunningScreen() {
             if (ImGui::Button("Reset mapping")) {
                 std::lock_guard lock(g_padMutex);
                 RemapReset();
+                g_held=0;
                 g_chatKeys.release();
+                for (int i=0;i<2;++i) { g_paddles[i]=-1; g_paddleKeys[i]={}; }
                 g_captureShortcut = DefaultCapture;
                 g_chatShortcut = {};
                 g_programs.fill({});
@@ -2864,11 +3194,17 @@ static void DrawRunningScreen() {
                 for (int i = LB_A; i <= LB_Y; ++i) g_programs[i].clear();
                 SaveSettings();
             }
+            if (drift) ImGui::TextColored(ui::ORANGE,"Possible stick drift (%s). Check the Sticks tab.",
+                drift==1 ? "left" : drift==2 ? "right" : "both");
             if (!g_launchError.empty()) ImGui::TextWrapped("%s", g_launchError.c_str());
             ImGui::Spacing();
             constexpr const char* supportLabel = "Buy me a coffee";
             ui::CenterNext(ImGui::CalcTextSize(supportLabel).x);
             ImGui::TextLinkOpenURL(supportLabel, "https://buymeacoffee.com/connectyourpro");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Sticks")) {
+            DrawStickSettings();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Motion & rumble")) {
@@ -2903,10 +3239,18 @@ static void DrawEffects() {
     {
         const bool supportsMotion = g_model == ControllerModel::ProCon2;
         bool dsu = g_dsuServer.IsRunning();
+        const bool columns = dsu && ImGui::GetContentRegionAvail().x>=570 &&
+            ImGui::BeginTable("##motion",2,ImGuiTableFlags_SizingStretchProp);
+        if (columns) {
+            ImGui::TableSetupColumn("Controls",ImGuiTableColumnFlags_WidthStretch,1.55f);
+            ImGui::TableSetupColumn("Pose",ImGuiTableColumnFlags_WidthStretch,1.f);
+            ImGui::TableNextColumn();
+        }
         ImGui::BeginDisabled(!supportsMotion);
         if (ImGui::Checkbox("Gyro (DSU)", &dsu)) {
             std::lock_guard lock(g_padMutex);
             g_dsuEnabled = dsu && StartMotionServer();
+            g_gyro={}; g_view={};
             if (!dsu) g_dsuServer.Stop();
             SaveSettings();
         }
@@ -2914,11 +3258,23 @@ static void DrawEffects() {
         if (!supportsMotion && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("Available on Pro Controller 2");
         else if (g_dsuServer.IsRunning()) {
-            ui::Hint("127.0.0.1:26760 (UDP)");
+            ImGui::SameLine();
+            ImGui::TextDisabled("127.0.0.1:26760");
             auto tick = g_lastMotionTick.load();
-            if (tick) ImGui::Text("Last sample: %llu ms ago", GetTickCount64() - tick);
-            else ImGui::TextDisabled("Waiting for motion...");
+            DrawGyroSettings();
+            if (columns) ImGui::TableNextColumn();
+            PadRotation pose;
+            {
+                std::lock_guard lock(g_padMutex);
+                pose = Tuning().swapAxes ? g_view.swapped : g_view.normal;
+            }
+            DrawPadPreview(g_pd3dDevice,g_pd3dDeviceContext,pose,tick && GetTickCount64()-tick<300);
+            if (ImGui::IsItemHovered()) {
+                if (tick) ImGui::SetTooltip("Last sample: %llu ms ago",GetTickCount64()-tick);
+                else ImGui::SetTooltip("Waiting for motion...");
+            }
         }
+        if (columns) ImGui::EndTable();
         ImGui::Spacing();
         ui::Section("Vibration");
         bool rum = g_rumbleEnabled;
@@ -3049,6 +3405,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int) {
     c[ImGuiCol_WindowBg] = {.071f,.082f,.116f,1.f};
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+    TrySubmitThreadpoolCallback(updates::check,nullptr,nullptr);
 
     bool done = false;
     while (!done) {
@@ -3057,12 +3414,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int) {
             TranslateMessage(&msg); DispatchMessage(&msg);
             if (msg.message == WM_QUIT) done = true;
         }
-        if (done) break;
-        LaunchPendingPrograms();
+        if (done || (g_exitAfterDisconnect && g_screen==AppScreen::Setup)) break;
+        // Teardown can own g_padMutex while removing the virtual device.
+        // Keep pumping window messages without waiting for that mutex.
+        if (g_screen==AppScreen::Running) LaunchPendingPrograms();
+        RefreshOverlay();
 
         if (g_screen.load() == AppScreen::Running && g_transportLost.exchange(false)) {
-            DoDisconnect();
             g_connectError = "Controller disconnected. Reconnect the controller and press Connect.";
+            BeginDisconnect();
         }
         if (IsIconic(g_hwnd)) {
             MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -3074,6 +3434,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int) {
         switch (g_screen.load()) {
             case AppScreen::Setup:      DrawSetupScreen();      break;
             case AppScreen::Connecting: DrawConnectingScreen(); break;
+            case AppScreen::Disconnecting: DrawConnectingScreen(); break;
             case AppScreen::Running:    DrawRunningScreen();    break;
         }
 
@@ -3085,7 +3446,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR commandLine, int) {
         g_pSwapChain->Present(1, 0);
     }
 
-    DoDisconnect();
+    if (g_disconnectThread.joinable()) g_disconnectThread.join();
+    else DoDisconnect();
     SaveSettings();
     if (g_vigem) { vigem_disconnect(g_vigem); vigem_free(g_vigem); g_vigem = nullptr; }
 

@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "DsuServer.h"
+#include "InputTuning.h"
 #include <array>
 #include <cstring>
 #include <iostream>
@@ -63,11 +64,26 @@ static bool MotionReachesClient(SOCKET client, const sockaddr_in& endpoint, DsuS
     server.UpdateController(0, report);
     if (!receive(-1.f, 2) || packet[23] != 2) return false;
     DsuMotionSample wired{0.25f,-1.f,0.f,630.f,-320.f,92.f};
+    InputTuning t;
+    t.adjust(wired);
     server.UpdateController(0, report, true, &wired);
-    float pitch = 0;
+    float pitch,yaw,roll;
     if (!receive(0.25f,3) || packet[23] != 1) return false;
     std::memcpy(&pitch, &packet[88], sizeof(pitch));
-    return pitch == wired.pitch;
+    std::memcpy(&yaw,&packet[92],4);
+    std::memcpy(&roll,&packet[96],4);
+    if (pitch!=630.f || yaw!=320.f || roll!=92.f) return false;
+    report.Report.wGyroY=400;
+    report.Report.wGyroZ=-800;
+    auto bt=DsuServer::BluetoothMotion(report);
+    t.swapAxes=true;
+    t.sensitivity=150;
+    t.adjust(bt);
+    server.UpdateController(0, report, true, &bt, false);
+    if (!receive(-1.f,4) || packet[23]!=2) return false;
+    std::memcpy(&yaw,&packet[92],4);
+    std::memcpy(&roll,&packet[96],4);
+    return yaw==-9.f && roll==-4.5f;
 }
 int main() {
     if (!UsbReportsDecode()) { std::cerr << "USB motion decoding failed\n"; return 1; }

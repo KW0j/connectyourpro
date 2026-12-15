@@ -257,6 +257,35 @@ float ApplyCalibratedAxis(int raw, int center, int minVal, int maxVal)
 }
 }
 
+Sticks ReadSticks(const uint8_t* data, bool classic) {
+    const auto& profile = GetActiveCalibration();
+    const StickCalibration standard{};
+    auto read = [](const uint8_t* p, const StickCalibration& c) {
+        return StickPoint{
+            ApplyCalibratedAxis(p[0] | ((p[1]&15)<<8), c.centerX,c.minX,c.maxX),
+            ApplyCalibratedAxis((p[1]>>4) | (p[2]<<4), c.centerY,c.minY,c.maxY)};
+    };
+    return {read(data, classic ? standard : profile.leftStick),
+            read(data+3, classic ? standard : profile.rightStick)};
+}
+
+static Sticks DefaultSticks(const uint8_t* data) {
+    auto values=ReadSticks(data,false);
+    for (int i=0; i<2; ++i) values[i]=InputTuning{}.filter(values[i],i,1.4f);
+    return values;
+}
+
+void SetSticks(XUSB_REPORT& r, const Sticks& s) {
+    r.sThumbLX=SHORT(s[0].x*32767); r.sThumbLY=SHORT(s[0].y*32767);
+    r.sThumbRX=SHORT(s[1].x*32767); r.sThumbRY=SHORT(s[1].y*32767);
+}
+
+void SetSticks(DS4_REPORT_EX& r, const Sticks& s) {
+    auto axis=[](float v) { return BYTE(128+std::lround(v*127)); };
+    r.Report.bThumbLX=axis(s[0].x); r.Report.bThumbLY=axis(-s[0].y);
+    r.Report.bThumbRX=axis(s[1].x); r.Report.bThumbRY=axis(-s[1].y);
+}
+
 constexpr uint32_t BUTTON_A_MASK_RIGHT    = 0x000800;
 constexpr uint32_t BUTTON_B_MASK_RIGHT    = 0x000200;
 constexpr uint32_t BUTTON_X_MASK_RIGHT    = 0x000400;
@@ -596,7 +625,7 @@ constexpr uint64_t BUTTON_L_THUMB     = 0x000008000000;
 constexpr uint64_t TRIGGER_LT_MASK    = 0x000000800000;
 constexpr uint64_t TRIGGER_RT_MASK    = 0x008000000000;
 
-DS4_REPORT_EX GenerateProControllerReport(const std::vector<uint8_t>& buffer, MotionProfile profile)
+DS4_REPORT_EX GenerateProControllerReport(const std::vector<uint8_t>& buffer, MotionProfile profile, const Sticks* sticks)
 {
     DS4_REPORT_EX report{};
     DS4_REPORT_INIT(reinterpret_cast<PDS4_REPORT>(&report.Report));
@@ -638,16 +667,7 @@ DS4_REPORT_EX GenerateProControllerReport(const std::vector<uint8_t>& buffer, Mo
     report.Report.bTriggerL = (state & TRIGGER_LT_MASK) ? 255 : 0;
     report.Report.bTriggerR = (state & TRIGGER_RT_MASK) ? 255 : 0;
 
-    const auto& cal = GetActiveCalibration();
-    auto [lx, ly] = decode_calibrated_stick(&buffer[10], cal.leftStick);
-    ly = -ly;
-    auto [rx, ry] = decode_calibrated_stick(&buffer[13], cal.rightStick);
-    ry = -ry;
-
-    report.Report.bThumbLX = static_cast<uint8_t>((lx / 32767.0f) * 127 + 128);
-    report.Report.bThumbLY = static_cast<uint8_t>((ly / 32767.0f) * 127 + 128);
-    report.Report.bThumbRX = static_cast<uint8_t>((rx / 32767.0f) * 127 + 128);
-    report.Report.bThumbRY = static_cast<uint8_t>((ry / 32767.0f) * 127 + 128);
+    SetSticks(report, sticks ? *sticks : DefaultSticks(&buffer[10]));
 
     ApplyMotionToReport(report, TransformMotion(DecodeMotionRaw(buffer), profile, JoyConSide::Right));
 
@@ -714,7 +734,7 @@ DS4_REPORT_EX GenerateNSOGCReport(const std::vector<uint8_t>& buffer)
     return report;
 }
 
-DS4_REPORT_EX GenerateSwitch2ProReport(const std::vector<uint8_t>& buffer, MotionProfile profile)
+DS4_REPORT_EX GenerateSwitch2ProReport(const std::vector<uint8_t>& buffer, MotionProfile profile, const Sticks* sticks)
 {
     DS4_REPORT_EX report{};
     DS4_REPORT_INIT(reinterpret_cast<PDS4_REPORT>(&report.Report));
@@ -760,34 +780,11 @@ DS4_REPORT_EX GenerateSwitch2ProReport(const std::vector<uint8_t>& buffer, Motio
     else if (dRight)          dpad = DS4_BUTTON_DPAD_EAST;
     DS4_SET_DPAD(reinterpret_cast<PDS4_REPORT>(&report.Report), static_cast<DS4_DPAD_DIRECTIONS>(dpad));
 
-    // Sticks: 12-bit packed, center ~2048, range 0-4095
-    auto decodeStick12 = [](uint8_t b0, uint8_t b1, uint8_t b2,
-                             const StickCalibration& cal) -> std::pair<int16_t, int16_t>
-    {
-        int x = b0 | ((b1 & 0x0F) << 8);
-        int y = ((b1 & 0xF0) >> 4) | (b2 << 4);
-        float fx = ApplyCalibratedAxis(x, cal.centerX, cal.minX, cal.maxX);
-        float fy = ApplyCalibratedAxis(y, cal.centerY, cal.minY, cal.maxY);
-        constexpr float dz = 0.05f;
-        if (std::abs(fx) < dz && std::abs(fy) < dz) return {0, 0};
-        fx = std::clamp(fx * 1.5f, -1.0f, 1.0f);
-        fy = std::clamp(fy * 1.5f, -1.0f, 1.0f);
-        return {static_cast<int16_t>(fx * 32767), static_cast<int16_t>(-fy * 32767)};
-    };
-
-    const auto& cal = GetActiveCalibration();
-    auto [lx, ly] = decodeStick12(buffer[6], buffer[7], buffer[8], cal.leftStick);
-    auto [rx, ry] = decodeStick12(buffer[9], buffer[10], buffer[11], cal.rightStick);
-
-    report.Report.bThumbLX = static_cast<uint8_t>((lx / 32767.0f) * 127 + 128);
-    report.Report.bThumbLY = static_cast<uint8_t>((ly / 32767.0f) * 127 + 128);
-    report.Report.bThumbRX = static_cast<uint8_t>((rx / 32767.0f) * 127 + 128);
-    report.Report.bThumbRY = static_cast<uint8_t>((ry / 32767.0f) * 127 + 128);
-
+    SetSticks(report, sticks ? *sticks : DefaultSticks(&buffer[6]));
     return report;
 }
 
-XUSB_REPORT GenerateSwitch2ProXboxReport(const std::vector<uint8_t>& buffer)
+XUSB_REPORT GenerateSwitch2ProXboxReport(const std::vector<uint8_t>& buffer, const Sticks* sticks)
 {
     XUSB_REPORT r{};
     XUSB_REPORT_INIT(&r);
@@ -821,45 +818,11 @@ XUSB_REPORT GenerateSwitch2ProXboxReport(const std::vector<uint8_t>& buffer)
 
     if (b3 & 0x01) r.wButtons |= XUSB_GAMEPAD_GUIDE;
 
-    // Sticks: 12-bit (0-4095, center ~2048) → Xbox SHORT (-32768..32767)
-    // Circular deadzone: apply on vector magnitude, not per-axis.
-    // This gives uniform coverage regardless of octagonal gate shape.
-    constexpr float STICK_DZ    = 0.10f; // 10% — absorbs LY drift (~9%) and wear
-    constexpr float STICK_BOOST = 1.40f; // slightly more to fully reach edges after DZ rescale
-
-    auto decodeStick = [&](
-        uint8_t xb0, uint8_t xb1,
-        uint8_t yb1, uint8_t yb2,
-        const StickCalibration& cal) -> std::pair<SHORT, SHORT>
-    {
-        int rawX = xb0 | ((xb1 & 0x0F) << 8);
-        int rawY = ((yb1 & 0xF0) >> 4) | (yb2 << 4);
-        float fx = ApplyCalibratedAxis(rawX, cal.centerX, cal.minX, cal.maxX);
-        float fy = ApplyCalibratedAxis(rawY, cal.centerY, cal.minY, cal.maxY);
-
-        float mag = std::sqrt(fx * fx + fy * fy);
-        if (mag < STICK_DZ) return { 0, 0 };
-
-        float newMag = std::clamp((mag - STICK_DZ) / (1.0f - STICK_DZ) * STICK_BOOST, 0.0f, 1.0f);
-        float scale = newMag / mag;
-        return {
-            static_cast<SHORT>(fx * scale * 32767.0f),
-            static_cast<SHORT>(fy * scale * 32767.0f)
-        };
-    };
-
-    const auto& cal = GetActiveCalibration();
-    auto [lx, ly] = decodeStick(buffer[6], buffer[7], buffer[7], buffer[8],   cal.leftStick);
-    auto [rx, ry] = decodeStick(buffer[9], buffer[10], buffer[10], buffer[11], cal.rightStick);
-    r.sThumbLX = lx;
-    r.sThumbLY = ly;
-    r.sThumbRX = rx;
-    r.sThumbRY = ry;
-
+    SetSticks(r, sticks ? *sticks : DefaultSticks(&buffer[6]));
     return r;
 }
 
-XUSB_REPORT GenerateProControllerXboxReport(const std::vector<uint8_t>& buffer)
+XUSB_REPORT GenerateProControllerXboxReport(const std::vector<uint8_t>& buffer, const Sticks* sticks)
 {
     XUSB_REPORT r{};
     XUSB_REPORT_INIT(&r);
@@ -888,29 +851,7 @@ XUSB_REPORT GenerateProControllerXboxReport(const std::vector<uint8_t>& buffer)
     if (state & BUTTON_DPAD_RIGHT) r.wButtons |= XUSB_GAMEPAD_DPAD_RIGHT;
     if (state & BUTTON_GUIDE) r.wButtons |= XUSB_GAMEPAD_GUIDE;
 
-    // Sticks: 0x30 format, buf[10-12]=left, buf[13-15]=right
-    // Nintendo 0x30 convention: pushing UP → raw increases → positive ly
-    // Xbox: positive sThumbLY = UP → NO negation needed (opposite of DS4!)
-    if (buffer.size() < 16) return r;
-
-    constexpr float DZ    = 0.10f;
-    constexpr float BOOST = 1.35f;
-    auto applyDZ = [&](int16_t v) -> int16_t {
-        float f = v / 32767.0f;
-        if (std::abs(f) < DZ) return 0;
-        float sign = f > 0.0f ? 1.0f : -1.0f;
-        return static_cast<int16_t>(
-            sign * std::clamp((std::abs(f) - DZ) / (1.0f - DZ) * BOOST, 0.0f, 1.0f) * 32767.0f);
-    };
-
-    const auto& cal = GetActiveCalibration();
-    auto [lx, ly] = decode_calibrated_stick(&buffer[10], cal.leftStick);
-    auto [rx, ry] = decode_calibrated_stick(&buffer[13], cal.rightStick);
-
-    r.sThumbLX =  applyDZ(lx);
-    r.sThumbLY =  applyDZ(ly);   // no Y negation for 0x30 → Xbox
-    r.sThumbRX =  applyDZ(rx);
-    r.sThumbRY =  applyDZ(ry);
+    SetSticks(r, sticks ? *sticks : DefaultSticks(&buffer[10]));
 
     return r;
 }
