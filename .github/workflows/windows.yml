@@ -8,3 +8,22 @@ jobs:
       - name: Build x64 release and run regression tests
         shell: cmd
         run: build_release.bat
+      - name: Check staged images and release paths
+        run: node tools/privacy.cjs build/testapp.exe
+  secrets:
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scan the checked-out source for credentials
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'gitleaks.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'gitleaks'
+          Invoke-WebRequest https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e') { throw 'Checksum mismatch' }
+          Expand-Archive $zip $dir
+          & "$dir/gitleaks.exe" dir --redact=100 .

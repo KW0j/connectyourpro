@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+# Public ad slot IDs and an ImGui key enum, never whole files.
+[[allowlists]]
+regexTarget = "match"
+regexes = [
+  '''41e9c03991d636acb01545dad9a6ee71''',
+  '''59b925d4241800e30d913dc5c88a750d''',
+  '''5bf3d3f75388c55232d592905f1f78e3''',
+  '''ImGuiKey_Keypad0'''
+]

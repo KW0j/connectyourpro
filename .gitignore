@@ -6,3 +6,14 @@ build_log.txt
 installer/Output/
 installer/redist/
 *.ini
+
+# Local credentials, signing material and crash dumps
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.key
+*.pem
+*.dmp
+*.pdb

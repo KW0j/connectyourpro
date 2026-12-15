@@ -96,6 +96,8 @@ target_link_libraries(dsu_pointer_tester
         gdi32
 )
 if(MSVC)
+  # Avoid embedding local source and SDK paths in WinRT diagnostics.
+  target_compile_definitions(testapp PRIVATE $<$<CONFIG:Release>:WINRT_NO_SOURCE_LOCATION>)
   target_compile_options(testapp PRIVATE /W3 /permissive-)
   target_compile_options(dsu_pointer_tester PRIVATE /W3 /permissive-)
 else()
