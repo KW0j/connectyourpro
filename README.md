@@ -19,6 +19,8 @@
 
 connectyourpro activates the Nintendo Switch 2 Pro Controller on Windows and presents either generation to supported games as an Xbox 360 (XInput) or DualShock 4 controller.
 
+**Hotfix 1.3.1** — Fixes reversed yaw in DSU games over USB and Bluetooth. The 3D preview keeps its existing orientation. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.3.1)
+
 **New in 1.3.0** — Tune stick dead zones, preview gyro movement in 3D and map GL, GR, ZL and ZR. [Release notes](https://github.com/KW0j/connectyourpro/releases/tag/v1.3.0)
 
 ## Features

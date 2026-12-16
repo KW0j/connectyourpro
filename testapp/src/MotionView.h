@@ -36,6 +36,9 @@ struct MotionView {
         lastUs=us;
         if (!valid) return;
         if (swap) std::swap(m.yaw,m.roll);
+        // Only the 3D model needs the opposite sign on the source yaw axis.
+        // Keep the DSU sample in the emulator's coordinate system.
+        m.yaw = -m.yaw;
         // With the buttons facing the player, steering is about local Y
         // (face normal). Turning the face sideways is about local Z.
         normal.integrate(m.pitch,m.yaw,-m.roll,elapsed*1e-6f);

@@ -7,7 +7,7 @@
 #include <winhttp.h>
 
 namespace updates {
-constexpr unsigned installed = 1003000; // 1.3.0, three decimal digits per component
+constexpr unsigned installed = 1003001; // 1.3.1, three decimal digits per component
 inline std::atomic<unsigned> available{};
 
 inline unsigned parse(std::string_view text) {

@@ -31,8 +31,7 @@ struct InputTuning {
     void adjust(DsuMotionSample& m) const {
         const float k = sensitivity*.01f;
         m.pitch = (m.pitch-bias[0])*k;
-        // Correct this source axis before remapping it to yaw or roll.
-        m.yaw = (bias[1]-m.yaw)*k;
+        m.yaw = (m.yaw-bias[1])*k;
         m.roll = (m.roll-bias[2])*k;
         if (swapAxes) std::swap(m.yaw,m.roll);
     }

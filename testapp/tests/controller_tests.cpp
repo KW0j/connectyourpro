@@ -147,8 +147,9 @@ static bool TestMotionView() {
         auto h=(swap ? steering.swapped : steering.normal).rotate({0,0,-1});
         auto v=(swap ? vertical.swapped : vertical.normal).rotate({0,0,-1});
         auto grip=(swap ? sideways.swapped : sideways.normal).rotate({1,0,0});
-        if (std::abs(grip.y+1)>.001f || std::abs(grip.z)>.001f) return false;
-        if (std::abs(h.x+1)>.001f || std::abs(v.y-1)>.001f) return false;
+        // Swapping moves the source yaw correction to the other preview axis.
+        if (std::abs(grip.y-(swap ? 1.f : -1.f))>.001f || std::abs(grip.z)>.001f) return false;
+        if (std::abs(h.x-(swap ? -1.f : 1.f))>.001f || std::abs(v.y-1)>.001f) return false;
     }
     return true;
 }
@@ -220,9 +221,9 @@ static bool TestTuning() {
 }
 
 int main(int argc, char** argv) {
-    if (updates::parse("1.3.0\r\n")!=updates::installed ||
-        updates::parse("1.2.99")>=updates::installed || updates::parse("1.10.0")<=updates::installed ||
-        updates::parse("1.3.1")<=updates::installed || updates::parse("2.0.0-beta") ||
+    if (updates::parse("1.3.1\r\n")!=updates::installed ||
+        updates::parse("1.3.0")>=updates::installed || updates::parse("1.10.0")<=updates::installed ||
+        updates::parse("1.3.2")<=updates::installed || updates::parse("2.0.0-beta") ||
         updates::parse("1.3") || updates::parse("1.3.1.html") || updates::parse("")) return 1;
     if (!TestExtendedMapping()) { std::cerr << "Extended mapping failed\n"; return 1; }
     if (!TestMotionView()) { std::cerr << "Motion preview failed\n"; return 1; }

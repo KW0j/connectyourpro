@@ -72,18 +72,26 @@ static bool MotionReachesClient(SOCKET client, const sockaddr_in& endpoint, DsuS
     std::memcpy(&pitch, &packet[88], sizeof(pitch));
     std::memcpy(&yaw,&packet[92],4);
     std::memcpy(&roll,&packet[96],4);
-    if (pitch!=630.f || yaw!=320.f || roll!=92.f) return false;
+    // Default DSU output must preserve the v1.2.3 signs independently of the preview.
+    if (pitch!=630.f || yaw!=-320.f || roll!=92.f) return false;
     report.Report.wGyroY=400;
     report.Report.wGyroZ=-800;
     auto bt=DsuServer::BluetoothMotion(report);
-    t.swapAxes=true;
-    t.sensitivity=150;
     t.adjust(bt);
     server.UpdateController(0, report, true, &bt, false);
     if (!receive(-1.f,4) || packet[23]!=2) return false;
     std::memcpy(&yaw,&packet[92],4);
     std::memcpy(&roll,&packet[96],4);
-    return yaw==-9.f && roll==-4.5f;
+    if (yaw!=3.f || roll!=-6.f) return false;
+    t.swapAxes=true;
+    t.sensitivity=150;
+    t.bias[1]=1.f;
+    t.adjust(bt);
+    server.UpdateController(0, report, true, &bt, false);
+    if (!receive(-1.f,5) || packet[23]!=2) return false;
+    std::memcpy(&yaw,&packet[92],4);
+    std::memcpy(&roll,&packet[96],4);
+    return yaw==-9.f && roll==3.f;
 }
 int main() {
     if (!UsbReportsDecode()) { std::cerr << "USB motion decoding failed\n"; return 1; }
